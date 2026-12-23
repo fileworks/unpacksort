@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -15,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
 from unpacksort import __version__
-from unpacksort.containers import ContainerFailureError, adapter_for
+from unpacksort.containers import FATAL_ERRORS, ContainerFailureError, adapter_for
 from unpacksort.detection import detect
 from unpacksort.journal import Journal, StateConflictError
 from unpacksort.mail import (
@@ -46,6 +47,8 @@ from unpacksort.reporting import write_outputs
 from unpacksort.safety import portable_text_key, safe_component
 from unpacksort.source_io import UnsafeSourceError, open_source
 from unpacksort.storage import BlobStore
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class _RecordSink(Protocol):
@@ -301,16 +304,15 @@ class Processor:
 
     def _discover(self, journal: Journal, store: BlobStore) -> None:
         if self.source.is_file():
-            for leaf in iter_mbox(
-                self.source, identity=_source_identity(self.source, self.source.parent)
-            ):
-                self._process_mail_leaf(
-                    leaf,
-                    journal,
-                    store,
-                    source_path=self.source.name,
-                    ancestor_digests=frozenset(),
-                )
+            self._discover_mbox(
+                self.source,
+                self.source.parent,
+                journal,
+                store,
+                source_path=self.source.name,
+                ancestry=(),
+                identity=_source_identity(self.source, self.source.parent),
+            )
             return
         for path, relative_path, ancestry, unsafe_reason in self._inventory.entries():
             self.progress.advance()
@@ -326,15 +328,15 @@ class Processor:
             try:
                 identity = _source_identity(path, self.source)
                 if is_confirmed_mbox(path, identity=identity):
-                    for leaf in iter_mbox(path, identity=identity):
-                        self._process_mail_leaf(
-                            leaf,
-                            journal,
-                            store,
-                            source_path=relative_path,
-                            ancestor_digests=frozenset(),
-                            source_ancestry=ancestry,
-                        )
+                    self._discover_mbox(
+                        path,
+                        self.source,
+                        journal,
+                        store,
+                        source_path=relative_path,
+                        ancestry=ancestry,
+                        identity=identity,
+                    )
                     continue
                 blob = self._ingest_path(path, self.source, store, ())
                 self._process_blob(
@@ -365,6 +367,37 @@ class Processor:
                     ancestry=ancestry,
                     reason=reason,
                 )
+
+    def _discover_mbox(
+        self,
+        path: Path,
+        root: Path,
+        journal: Journal,
+        store: BlobStore,
+        *,
+        source_path: str,
+        ancestry: tuple[AncestryNode, ...],
+        identity: os.stat_result,
+    ) -> None:
+        empty = True
+        for leaf in iter_mbox(path, identity=identity):
+            empty = False
+            self._process_mail_leaf(
+                leaf,
+                journal,
+                store,
+                source_path=source_path,
+                ancestor_digests=frozenset(),
+                source_ancestry=ancestry,
+            )
+        if empty:
+            self._retain_empty_mail(
+                self._ingest_path(path, root, store, ()),
+                journal,
+                logical_name=path.name,
+                source_path=source_path,
+                ancestry=ancestry,
+            )
 
     def _process_mail_leaf(
         self,
@@ -432,7 +465,131 @@ class Processor:
             budgets=budgets,
         )
 
+    def _retain_empty_mail(
+        self,
+        blob: Blob,
+        journal: _RecordSink,
+        *,
+        logical_name: str,
+        source_path: str,
+        ancestry: tuple[AncestryNode, ...],
+        diagnostics: tuple[Diagnostic, ...] = (),
+        metadata: dict[str, str] | None = None,
+        mbox: bool = True,
+    ) -> None:
+        """Keep a mail-like file that yielded no parts.
+
+        A letter with ``Date:`` and ``Subject:`` lines looks like a message, and
+        a message with only a display body yields nothing. Without its original
+        the text would be missing from a complete result.
+        """
+
+        detection = detect(blob.path, logical_name)
+        suffix = PurePosixPath(logical_name).suffix.casefold()
+        if detection.container is not None or suffix in {"", ".eml", ".mbox"}:
+            detection = DetectionResult(
+                "application/mbox" if mbox else "message/rfc822",
+                Group.EMAIL,
+                ".mbox" if mbox else ".eml",
+                DetectionMethod.PARSER,
+            )
+        self._record_atomic(
+            blob,
+            journal,
+            detection,
+            logical_name=logical_name,
+            source_path=source_path,
+            ancestry=ancestry,
+            diagnostics=diagnostics,
+            metadata=metadata or {},
+        )
+
+    def _record_atomic(
+        self,
+        blob: Blob,
+        journal: _RecordSink,
+        detection: DetectionResult,
+        *,
+        logical_name: str,
+        source_path: str,
+        ancestry: tuple[AncestryNode, ...],
+        diagnostics: tuple[Diagnostic, ...],
+        metadata: dict[str, str],
+    ) -> None:
+        """Record one file that is published as it is, subject to the PDF policy."""
+
+        skipped = self.policy.pdf_only and detection.group is not Group.PDF
+        self._record_blob_occurrence(
+            journal,
+            blob,
+            logical_name,
+            source_path,
+            ancestry,
+            detection,
+            Status.SKIPPED if skipped else Status.ELIGIBLE,
+            Reason.POLICY_NON_PDF if skipped else None,
+            diagnostics,
+            metadata,
+        )
+
     def _process_blob(
+        self,
+        blob: Blob,
+        *,
+        logical_name: str,
+        source_path: str,
+        ancestry: tuple[AncestryNode, ...],
+        depth: int,
+        ancestor_digests: frozenset[str],
+        journal: _RecordSink,
+        store: BlobStore,
+        metadata: dict[str, str],
+        diagnostics: tuple[Diagnostic, ...],
+        force_atomic: bool = False,
+        budgets: tuple[ContainerAccounting, ...] = (),
+    ) -> None:
+        """Process one file; an unexpected parser failure stays inside that file."""
+
+        try:
+            self._expand_blob(
+                blob,
+                logical_name=logical_name,
+                source_path=source_path,
+                ancestry=ancestry,
+                depth=depth,
+                ancestor_digests=ancestor_digests,
+                journal=journal,
+                store=store,
+                metadata=metadata,
+                diagnostics=diagnostics,
+                force_atomic=force_atomic,
+                budgets=budgets,
+            )
+        except (ContainerFailureError, LimitExceededError, *FATAL_ERRORS):
+            raise
+        except Exception as error:
+            _LOGGER.exception("could not process %s; keeping the original", source_path)
+            self.progress.failed()
+            self._record_blob_occurrence(
+                journal,
+                blob,
+                logical_name,
+                source_path,
+                ancestry,
+                DetectionResult(
+                    "application/octet-stream",
+                    Group.ARCHIVES_UNPROCESSED,
+                    PurePosixPath(logical_name).suffix or ".bin",
+                    DetectionMethod.UNKNOWN,
+                    reason=Reason.PROCESSING_ERROR,
+                ),
+                Status.UNPROCESSED,
+                Reason.PROCESSING_ERROR,
+                (*diagnostics, Diagnostic(Reason.PROCESSING_ERROR.value, type(error).__name__)),
+                metadata,
+            )
+
+    def _expand_blob(
         self,
         blob: Blob,
         *,
@@ -486,23 +643,15 @@ class Processor:
             )
             return
         if detection.container is None or force_atomic:
-            status = (
-                Status.SKIPPED
-                if self.policy.pdf_only and detection.group is not Group.PDF
-                else Status.ELIGIBLE
-            )
-            reason = Reason.POLICY_NON_PDF if status is Status.SKIPPED else None
-            self._record_blob_occurrence(
-                journal,
+            self._record_atomic(
                 blob,
-                logical_name,
-                source_path,
-                ancestry,
+                journal,
                 detection,
-                status,
-                reason,
-                diagnostics,
-                metadata,
+                logical_name=logical_name,
+                source_path=source_path,
+                ancestry=ancestry,
+                diagnostics=diagnostics,
+                metadata=metadata,
             )
             return
         container_id = _stable_id(
@@ -610,6 +759,22 @@ class Processor:
                 error.reason,
             )
             return
+        except BaseException:
+            subtree.close()
+            raise
+        if not members:
+            # A valid archive without files is kept as it is, so that nothing
+            # from the source is missing from the result.
+            self._record_atomic(
+                blob,
+                subtree,
+                detection,
+                logical_name=logical_name,
+                source_path=source_path,
+                ancestry=ancestry,
+                diagnostics=diagnostics,
+                metadata=metadata,
+            )
         subtree.record_container(
             ContainerRecord(
                 container_id=container_id,
@@ -728,6 +893,20 @@ class Processor:
                 error.reason,
             )
             return
+        except BaseException:
+            subtree.close()
+            raise
+        if leaf_count == 0:
+            self._retain_empty_mail(
+                blob,
+                subtree,
+                logical_name=logical_name,
+                source_path=source_path,
+                ancestry=ancestry,
+                diagnostics=diagnostics,
+                metadata=metadata,
+                mbox=is_mbox,
+            )
         subtree.record_container(
             ContainerRecord(
                 container_id=container_id,

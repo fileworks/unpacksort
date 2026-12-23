@@ -23,6 +23,25 @@ class PublicationError(Exception):
     """A blob could not be published safely, so it was not published at all."""
 
 
+class StagingError(Exception):
+    """Private staging itself failed (for example a full disk).
+
+    Deliberately not an ``OSError``: parsers treat those as damaged input, and a
+    full disk must stop the run instead of labelling every archive corrupt.
+    """
+
+
+@contextmanager
+def staging_writes() -> Iterator[None]:
+    """Turn operating-system failures of private writes into a fatal error."""
+
+    try:
+        yield
+    except OSError as error:
+        msg = f"private staging failed: {error}"
+        raise StagingError(msg) from error
+
+
 class BlobStore:
     """Private content-addressed storage owned by one destination."""
 
@@ -91,23 +110,31 @@ class BlobStore:
         digest = hashlib.sha256()
         size = 0
         try:
-            with temporary.open("xb") as destination:
+            with staging_writes():
+                destination = temporary.open("xb")
+            try:
                 while chunk := stream.read(CHUNK_SIZE):
                     size += len(chunk)
                     if size > max_bytes:
                         raise LimitExceededError(limit_reason, owner=limit_owner)
                     digest.update(chunk)
-                    destination.write(chunk)
-                destination.flush()
-                os.fsync(destination.fileno())
+                    with staging_writes():
+                        destination.write(chunk)
+                with staging_writes():
+                    destination.flush()
+                    os.fsync(destination.fileno())
+            finally:
+                with staging_writes():
+                    destination.close()
             hexadecimal = digest.hexdigest()
             final = self.root / hexadecimal[:2] / hexadecimal
-            final.parent.mkdir(parents=True, exist_ok=True)
-            if final.exists():
-                temporary.unlink()
-            else:
-                temporary.replace(final)
-                _fsync_directory(final.parent)
+            with staging_writes():
+                final.parent.mkdir(parents=True, exist_ok=True)
+                if final.exists():
+                    temporary.unlink()
+                else:
+                    temporary.replace(final)
+                    _fsync_directory(final.parent)
             blob = Blob(digest=hexadecimal, size=size, path=final)
             self.journal.record_blob(blob)
             return blob

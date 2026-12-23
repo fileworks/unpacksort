@@ -84,6 +84,11 @@ Detection uses validated structures, signatures, package profiles, and parser
 evidence before a normalized extension fallback. It never consults host
 `libmagic`, locale, or filesystem type metadata.
 
+Some signatures are shared by several formats. For ISO media (`ftyp`) the brands
+decide between HEIC/AVIF/CR3 images, M4A audio and MP4/MOV video; for TIFF-based
+files a camera RAW extension is kept, and DNG and CR2 are recognized by structure.
+The original extension is replaced only when it contradicts that evidence.
+
 PDF signatures and extensions select candidates only. A password-protected PDF
 is `encrypted_pdf`; a parser-invalid candidate is `corrupt_pdf`. Neither enters
 `pdf`.
@@ -96,7 +101,12 @@ and one-based part paths.
 
 Only unnamed `text/plain` or `text/html` leaves without attachment disposition,
 filename/name parameter, or Content-ID are display bodies. Every other leaf is
-recovered, including:
+recovered. A message or mbox file that yields no recovered leaf, such as a mail
+with only a display body or a plain letter with `Date:` and `Subject:` lines, is
+published as the original file instead, so its text is not missing from the
+result. In a mailbox where other messages do have recovered leaves, such a message
+is published on its own as `message.eml`. Display bodies of messages that do have
+other leaves are not published separately. Recovered leaves include:
 
 - attached text;
 - named or unnamed inline images, styles, and resources;
@@ -107,7 +117,8 @@ An unnamed emitted leaf starts as `part-NNNN.bin`; deterministic detection
 replaces `.bin` with its canonical extension when known. Original filename
 parameters, Content-ID, disposition, content type, transfer encoding, selected
 headers, parser defects, generated name, and full ancestry remain in the
-manifest.
+manifest. The bytes of `8bit` and `binary` attachments are kept exactly,
+including CR and CRLF.
 
 An attached `message/rfc822` is both emitted as `.eml` and traversed for its own
 non-body parts. Repeated bytes retain independent occurrence provenance.
@@ -137,7 +148,11 @@ expanded; a structural document with a misleading name remains one native file.
 RAR is signature-recognized but deliberately unsupported. In normal mode it is
 deduplicated under `archives/unprocessed` with `unsupported_rar`. An encrypted,
 corrupt, unsafe, cyclic, or limit-failed container invalidates all tentative
-descendants and is retained the same way. In PDF-only mode its provenance and
+descendants and is retained the same way. A TAR counts as corrupt unless its
+end marker follows the last member and the rest of the file is empty: a damaged
+header, a truncated file and appended data all make the result partial. Compressed
+TARs are read to the end so that their checksums are verified. A valid archive
+without any file is published as it is. In PDF-only mode its provenance and
 reason remain report-only.
 
 Archive absolute/drive/UNC paths, `..`, NUL, alternate-data-stream syntax,
@@ -242,6 +257,9 @@ partial success, interruption, and fatal failure.
   new destination.
 - `corrupt_archive` / `corrupt_pdf`: preserve the original and inspect the
   manifest ancestry. Tentative descendants were not published.
+- `processing_error`: a parser failed unexpectedly on this one file. The original
+  is retained under `archives/unprocessed` and the run continues; the logfile has
+  the details.
 - `unsafe_path` / `unsafe_entry`: inspect the original in an isolated
   environment. Links and special entries are never recreated.
 - `*_limit`: use the report to identify the threshold. Increase a limit only

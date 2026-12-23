@@ -82,6 +82,7 @@ class Reason(str, Enum):
     GLOBAL_SIZE_LIMIT = "global_size_limit"
     EXPANSION_RATIO_LIMIT = "expansion_ratio_limit"
     CYCLE = "cycle"
+    PROCESSING_ERROR = "processing_error"
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +113,7 @@ class DetectionResult:
     method: DetectionMethod
     container: str | None = None
     reason: Reason | None = None
-    registry_version: int = 1
+    registry_version: int = 2
 
 
 @dataclass(frozen=True, slots=True)

@@ -157,9 +157,13 @@ def test_unattributable_bytes_in_confirmed_mbox_are_reported(tmp_path: Path) -> 
     )
     assert is_confirmed_mbox(path)
     leaves = list(iter_mbox(path))
-    assert len(leaves) == 1
-    assert leaves[0].reason is Reason.UNATTRIBUTABLE_MAIL_BYTES
-    assert leaves[0].ancestry[0].identifier == "message-000002"
+    # The valid message has only a body and is kept whole beside the failure.
+    letter, failure = leaves
+    assert letter.payload is not None
+    assert b"ordinary body" in letter.payload
+    assert letter.ancestry[0].identifier == "message-000001"
+    assert failure.reason is Reason.UNATTRIBUTABLE_MAIL_BYTES
+    assert failure.ancestry[0].identifier == "message-000002"
 
 
 @given(
