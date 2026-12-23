@@ -1,21 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title description">
   <title id="title">unpacksort · Fileworks</title>
   <desc id="description">Recover, deduplicate, and sort nested mail and archive content.</desc>
-  <rect width="1280" height="640" fill="#FAF7F2"/>
-  <rect x="72" y="72" width="1136" height="496" rx="32" fill="#FFFFFF" stroke="#E6E3E0" stroke-width="2"/>
-  <svg x="112" y="108" width="128" height="128" viewBox="0 0 32 32" aria-hidden="true">
-    <g fill="none" stroke="#2A251F" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 14.8h13.2v11H6zM6 14.8 4 9.8M19.2 14.8l2-5"/><path stroke="#E8582A" d="M22.8 15.3h5M22.8 20.3h5M22.8 25.3h5"/></g>
+  <rect width="1280" height="640" fill="#F3F5F8"/>
+  <rect x="72" y="72" width="1136" height="496" rx="32" fill="#FFFFFF" stroke="#DCE1E8" stroke-width="2"/>
+  <svg x="112" y="112" width="120" height="120" viewBox="0 0 48 48" aria-hidden="true">
+    <rect width="48" height="48" rx="11.5" fill="#105BBC"/><rect x="13" y="8" width="22" height="18" rx="2.5" fill="#9CC5FB"/><path fill="none" stroke="#105BBC" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="m14.5 10.5 9.5 7.5 9.5-7.5"/><path fill="#FFFFFF" d="M10 25h28v12a3 3 0 0 1-3 3H13a3 3 0 0 1-3-3z"/><path fill="#FFFFFF" d="m10 25-4.5-5.5h7L17 25zM38 25l4.5-5.5h-7L31 25z"/><path fill="none" stroke="#105BBC" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" d="M20 31.5h8"/>
   </svg>
-  <text x="274" y="159" fill="#C2410C" font-family="Geist Sans,system-ui,sans-serif" font-size="24" font-weight="700" letter-spacing="2">FILEWORKS</text>
-  <text x="274" y="220" fill="#14110F" font-family="Geist Sans,system-ui,sans-serif" font-size="52" font-weight="650">unpacksort</text>
-  <text x="112" y="354" fill="#221E1C" font-family="Geist Sans,system-ui,sans-serif" font-size="31" font-weight="500">Recover, deduplicate, and sort nested mail and archive content.</text>
-  <path d="M112 410H1168" stroke="#E6E3E0" stroke-width="2"/>
+  <text x="274" y="159" fill="#105BBC" font-family="Geist,Segoe UI,system-ui,sans-serif" font-size="24" font-weight="700" letter-spacing="2">FILEWORKS</text>
+  <text x="274" y="220" fill="#14181F" font-family="Geist,Segoe UI,system-ui,sans-serif" font-size="52" font-weight="650">unpacksort</text>
+  <text x="112" y="354" fill="#232A35" font-family="Geist,Segoe UI,system-ui,sans-serif" font-size="31" font-weight="500">Recover, deduplicate, and sort nested mail and archive content.</text>
+  <path d="M112 410H1168" stroke="#DCE1E8" stroke-width="2"/>
   <g>
-    <text x="112" y="461" fill="#C2410C" font-family="Geist Sans,system-ui,sans-serif" font-size="14" font-weight="700" letter-spacing="1.8">TYPE</text>
-    <text x="112" y="500" fill="#655D58" font-family="Geist Sans,system-ui,sans-serif" font-size="22" font-weight="500">Command-line tool</text>
-    <text x="456" y="461" fill="#C2410C" font-family="Geist Sans,system-ui,sans-serif" font-size="14" font-weight="700" letter-spacing="1.8">INSTALL</text>
-    <text x="456" y="500" fill="#655D58" font-family="Geist Mono,ui-monospace,monospace" font-size="22" font-weight="500">pipx · Homebrew</text>
-    <text x="800" y="461" fill="#C2410C" font-family="Geist Sans,system-ui,sans-serif" font-size="14" font-weight="700" letter-spacing="1.8">RESULT</text>
-    <text x="800" y="500" fill="#655D58" font-family="Geist Sans,system-ui,sans-serif" font-size="22" font-weight="500">Manifest + report</text>
+    <text x="112" y="461" fill="#105BBC" font-family="Geist,Segoe UI,system-ui,sans-serif" font-size="14" font-weight="700" letter-spacing="1.8">TYPE</text>
+    <text x="112" y="500" fill="#566070" font-family="Geist,Segoe UI,system-ui,sans-serif" font-size="22" font-weight="500">Command-line tool</text>
+    <text x="456" y="461" fill="#105BBC" font-family="Geist,Segoe UI,system-ui,sans-serif" font-size="14" font-weight="700" letter-spacing="1.8">INSTALL</text>
+    <text x="456" y="500" fill="#566070" font-family="Geist Mono,Cascadia Mono,ui-monospace,monospace" font-size="22" font-weight="500">pipx · Homebrew</text>
+    <text x="800" y="461" fill="#105BBC" font-family="Geist,Segoe UI,system-ui,sans-serif" font-size="14" font-weight="700" letter-spacing="1.8">RESULT</text>
+    <text x="800" y="500" fill="#566070" font-family="Geist,Segoe UI,system-ui,sans-serif" font-size="22" font-weight="500">Manifest + report</text>
   </g>
 </svg>
