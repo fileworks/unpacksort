@@ -257,3 +257,16 @@ def test_release_build_inputs_are_pinned_and_constrained() -> None:
         "pluggy==1.6.0",
         "trove-classifiers==2026.6.1.19",
     ]
+
+
+def test_external_actions_are_pinned_to_full_commits() -> None:
+    root = Path(__file__).parents[1] / ".github"
+    lines = [
+        line.strip()
+        for path in root.rglob("*.yml")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if re.match(r"\s*(?:-\s+)?uses:\s+[^./\s]", line)
+    ]
+    assert lines
+    for line in lines:
+        assert re.search(r"@[0-9a-f]{40} # v\d+(?:\.\d+)*$", line), line
