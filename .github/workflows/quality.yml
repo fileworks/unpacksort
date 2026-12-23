@@ -124,7 +124,13 @@ jobs:
           uv export --locked --all-groups --no-emit-project \
             --format pylock.toml \
             --output-file "$RUNNER_TEMP/dependency-audit/pylock.toml" --quiet
-          uvx --from pip-audit==2.9.0 pip-audit --locked "$RUNNER_TEMP/dependency-audit" --strict
+          # Pillow has no fix yet for GHSA-rr9w-vmjp-9cg9: a crash in ImageMath, which nothing
+          # here uses. Accepted by the owner until 2027-01-31; from then on it fails again.
+          ignored=()
+          if [[ "$(date -u +%Y%m%d)" -le 20270131 ]]; then
+            ignored=(--ignore-vuln GHSA-rr9w-vmjp-9cg9)
+          fi
+          uvx --from pip-audit==2.9.0 pip-audit --locked "$RUNNER_TEMP/dependency-audit" --strict "${ignored[@]}"
 
   docs-links:
     timeout-minutes: 5
