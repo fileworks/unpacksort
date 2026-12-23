@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 import stat
 import tarfile
 import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 import py7zr
 import zstandard
@@ -18,7 +19,14 @@ from py7zr.io import Py7zIO, WriterFactory
 from unpacksort.models import Blob, Reason
 from unpacksort.policy import Accounting, ContainerAccounting, LimitExceededError, Policy
 from unpacksort.safety import portable_text_key, unsafe_logical_path
-from unpacksort.storage import BlobStore
+from unpacksort.storage import BlobStore, StagingError, staging_writes
+
+TAR_BLOCK = 512
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+ZSTD_SKIPPABLE = 0x184D2A5
+ZSTD_BLOCK_HEADER = 3
+# Never evidence about the archive: these end the run (see ``StagingError``).
+FATAL_ERRORS = (StagingError, sqlite3.Error)
 
 
 class ContainerFailureError(Exception):
@@ -137,7 +145,7 @@ class ZipAdapter:
                 bad_member = archive.testzip()
                 if bad_member is not None:
                     raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
-        except ContainerFailureError:
+        except (ContainerFailureError, *FATAL_ERRORS):
             raise
         except LimitExceededError as error:
             raise ContainerFailureError(error.reason, owner=error.owner) from error
@@ -148,7 +156,7 @@ class ZipAdapter:
                 else Reason.CORRUPT_ARCHIVE
             )
             raise ContainerFailureError(reason) from error
-        except (OSError, EOFError, ValueError, zipfile.BadZipFile) as error:
+        except Exception as error:  # zlib, bz2, lzma and struct errors are not BadZipFile
             raise ContainerFailureError(Reason.CORRUPT_ARCHIVE) from error
         _check_observed(staged, policy)
         return staged
@@ -168,8 +176,7 @@ class TarAdapter:
         """Stage a TAR subtree only after every member passes."""
         try:
             with _open_tar(blob, store, policy) as archive:
-                infos = archive.getmembers()
-                _check_container_count(len(infos), policy)
+                infos = _bounded_tar_members(archive, policy, budgets)
                 ordered = sorted(
                     enumerate(infos),
                     key=lambda pair: (*portable_text_key(pair[1].name), pair[0]),
@@ -216,11 +223,12 @@ class TarAdapter:
                             blob=member_blob,
                         ),
                     )
-        except ContainerFailureError:
+                _require_tar_end(archive, policy)
+        except (ContainerFailureError, *FATAL_ERRORS):
             raise
         except LimitExceededError as error:
             raise ContainerFailureError(error.reason, owner=error.owner) from error
-        except (OSError, EOFError, ValueError, tarfile.TarError, zstandard.ZstdError) as error:
+        except Exception as error:  # zlib and lzma errors are not tarfile errors
             raise ContainerFailureError(Reason.CORRUPT_ARCHIVE) from error
         _check_observed(staged, policy)
         return staged
@@ -309,7 +317,7 @@ class SevenZipAdapter:
                             )
                     finally:
                         factory.release_all()
-        except ContainerFailureError:
+        except (ContainerFailureError, *FATAL_ERRORS):
             raise
         except LimitExceededError as error:
             raise ContainerFailureError(error.reason, owner=error.owner) from error
@@ -346,7 +354,8 @@ class _BoundedWriter(Py7zIO):
         if self._size + len(payload) > self.limit:
             raise LimitExceededError(self.reason, owner=self.owner)
         self.observed.charge(len(payload))
-        written = self._stream.write(payload)
+        with staging_writes():
+            written = self._stream.write(payload)
         self._size += written
         return written
 
@@ -444,7 +453,7 @@ class _TarContext:
 def _open_tar(blob: Blob, store: BlobStore, policy: Policy) -> _TarContext:
     with blob.path.open("rb") as stream:
         magic = stream.read(4)
-    if magic != b"\x28\xb5\x2f\xfd":
+    if magic != ZSTD_MAGIC:
         return _TarContext(tarfile.open(blob.path, mode="r:*"))
     temporary = store.temp / f"tar-zstd-{blob.digest}.tmp"
     temporary.unlink(missing_ok=True)
@@ -453,17 +462,96 @@ def _open_tar(blob: Blob, store: BlobStore, policy: Policy) -> _TarContext:
         with (
             blob.path.open("rb") as source,
             temporary.open("xb") as target,
-            zstandard.ZstdDecompressor().stream_reader(source) as reader,
+            # Without this the reader stops after the first frame and the rest
+            # of a multi-frame archive would silently be missing.
+            zstandard.ZstdDecompressor().stream_reader(
+                source,
+                read_across_frames=True,
+            ) as reader,
         ):
             while chunk := reader.read(1024 * 1024):
                 observed += len(chunk)
                 if observed > policy.max_container_bytes:
                     raise LimitExceededError(Reason.CONTAINER_SIZE_LIMIT)
-                target.write(chunk)
+                with staging_writes():
+                    target.write(chunk)
+        with blob.path.open("rb") as source:
+            _require_complete_zstd(source, blob.size)
         return _TarContext(tarfile.open(temporary, mode="r:"), temporary)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _bounded_tar_members(
+    archive: tarfile.TarFile,
+    policy: Policy,
+    budgets: tuple[ContainerAccounting, ...],
+) -> list[tarfile.TarInfo]:
+    """List members, stopping at the first limit instead of after reading them all."""
+
+    infos: list[tarfile.TarInfo] = []
+    declared = 0
+    while (info := archive.next()) is not None:
+        infos.append(info)
+        _check_container_count(len(infos), policy)
+        if info.isreg():
+            _check_declared(info.size, None, policy)
+            declared += info.size
+            for budget in budgets:
+                budget.preflight(declared)
+    return infos
+
+
+def _require_tar_end(archive: tarfile.TarFile, policy: Policy) -> None:
+    """Prove that listing stopped at the end marker and read the stream to its end.
+
+    ``tarfile`` stops without an error at a damaged header or a truncated file,
+    so everything behind that point would be missing from a "complete" result.
+    Reading on also makes gzip, bzip2 and xz verify their trailing checksums.
+    """
+
+    stream = archive.fileobj
+    if stream is None:
+        raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
+    stream.seek(archive.offset)
+    observed = 0
+    while chunk := stream.read(1024 * 1024):
+        observed += len(chunk)
+        if chunk.count(0) != len(chunk):
+            raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
+        if observed > policy.max_container_bytes:
+            raise ContainerFailureError(Reason.CONTAINER_SIZE_LIMIT)
+    if observed < TAR_BLOCK:
+        raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
+
+
+def _require_complete_zstd(stream: BinaryIO, size: int) -> None:
+    """Walk frame and block headers, because the reader accepts truncated input."""
+
+    position = 0
+    while position < size:
+        stream.seek(position)
+        header = stream.read(18)
+        magic = int.from_bytes(header[:4], "little")
+        if magic >> 4 == ZSTD_SKIPPABLE:
+            position += 8 + int.from_bytes(header[4:8], "little")
+            continue
+        parameters = zstandard.get_frame_parameters(header)
+        position += zstandard.frame_header_size(header)
+        last = False
+        while not last:
+            stream.seek(position)
+            raw = stream.read(ZSTD_BLOCK_HEADER)
+            if len(raw) != ZSTD_BLOCK_HEADER:
+                raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
+            block = int.from_bytes(raw, "little")
+            last = bool(block & 1)
+            run_length = (block >> 1) & 3 == 1
+            position += ZSTD_BLOCK_HEADER + (1 if run_length else block >> 3)
+        position += 4 if parameters.has_checksum else 0
+    if position != size:
+        raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
 
 
 def _check_container_count(count: int, policy: Policy) -> None:

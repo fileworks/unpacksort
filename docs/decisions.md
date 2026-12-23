@@ -8,6 +8,7 @@ decision record. Missing private notes do not block ordinary work.
 
 | Date | Choice | Reason | Owning documentation |
 |---|---|---|---|
+| 2026-12-23 | Nothing extracted means the original is published; a parser failure is contained in its file | Mail-like letters, body-only mail, zero-filled files and damaged TARs disappeared from results reported as complete, and one damaged archive ended the whole run. Only private staging and journal failures stay fatal. | [manual](manual.md) |
 | 2026-11-02 | Intel Macs use verified wheels; Homebrew installs target Apple Silicon | Avoid unsupported Intel Homebrew source builds while retaining native installation coverage | [installation](../README.md#install) |
 | 2026-11-01 | Audit the portable lock rather than host-filtered requirements | CPython audits skipped the vulnerable PyPy Brotli alternative; PEP 751 auditing covers all locked variants without dependency installation | [contributing](../CONTRIBUTING.md#ci-cadence) |
 | 2026-11-01 | Monthly scale and static checks once; full native matrices retained | Reduce repeated scale and static work; artifact E2E stays on every platform/interpreter and weekly full CI remains release evidence | [contributing](../CONTRIBUTING.md#ci-cadence) |

@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import mailbox
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from email import policy
 from email.message import Message
-from email.parser import BytesParser
+from email.parser import BytesHeaderParser, BytesParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -54,7 +55,9 @@ def is_confirmed_mbox(path: Path, *, identity: os.stat_result | None = None) -> 
             first = stream.readline(4096)
         if not first.startswith(b"From "):
             return False
-        box = _open_mbox(path, identity)
+        # Headers are the whole evidence; not parsing bodies keeps a malformed
+        # body from deciding whether the file is recognized at all.
+        box = _open_mbox(path, identity, factory=_parse_mailbox_headers)
         try:
             return any(_has_message_evidence(message) for message in box)
         finally:
@@ -71,7 +74,7 @@ def is_confirmed_message(path: Path) -> bool:
             payload = stream.read(RECOGNITION_BYTES)
     except OSError:
         return False
-    message = BytesParser(policy=MAIL_POLICY).parsebytes(payload)
+    message = BytesHeaderParser(policy=MAIL_POLICY).parsebytes(payload)
     headers = {name.casefold() for name in message}
     identity_count = len(headers.intersection(IDENTITY_HEADERS))
     structural = bool(headers.intersection({"mime-version", "content-type"}))
@@ -84,22 +87,16 @@ def iter_mbox(path: Path, *, identity: os.stat_result | None = None) -> Iterator
     box = _open_mbox(path, identity)
     try:
         found = False
-        for message_index, message in enumerate(box, start=1):
+        for message_index, key in enumerate(box.iterkeys(), start=1):
             found = True
             message_id = f"message-{message_index:06d}"
             root = (AncestryNode("message", message_id),)
-            if not _has_message_evidence(message):
-                yield MailLeaf(
-                    logical_name="unattributable-mail.bin",
-                    ancestry=root,
-                    metadata={},
-                    diagnostics=(Diagnostic(Reason.UNATTRIBUTABLE_MAIL_BYTES.value),),
-                    payload=None,
-                    reason=Reason.UNATTRIBUTABLE_MAIL_BYTES,
-                )
-                continue
-            digest = hashlib.sha256(message.as_bytes(policy=MAIL_POLICY)).hexdigest()
-            yield from _walk_message(message, root, (), frozenset({digest}), ())
+            try:
+                yield from _iter_mailbox_message(box, key, root)
+            except OSError:
+                raise
+            except Exception as error:  # noqa: BLE001 - one message must not end the mailbox
+                yield from _unparsed_message(box, key, root, error)
         if not found and path.stat().st_size:
             yield MailLeaf(
                 logical_name="unattributable-mail.bin",
@@ -113,8 +110,61 @@ def iter_mbox(path: Path, *, identity: os.stat_result | None = None) -> Iterator
         box.close()
 
 
-def _open_mbox(path: Path, identity: os.stat_result | None) -> mailbox.mbox:
-    box = mailbox.mbox(path, factory=_parse_mailbox_message, create=False)
+def _iter_mailbox_message(
+    box: mailbox.mbox,
+    key: str,
+    root: tuple[AncestryNode, ...],
+) -> Iterator[MailLeaf]:
+    message = box[key]
+    if not _has_message_evidence(message):
+        yield MailLeaf(
+            logical_name="unattributable-mail.bin",
+            ancestry=root,
+            metadata={},
+            diagnostics=(Diagnostic(Reason.UNATTRIBUTABLE_MAIL_BYTES.value),),
+            payload=None,
+            reason=Reason.UNATTRIBUTABLE_MAIL_BYTES,
+        )
+        return
+    digest = hashlib.sha256(message.as_bytes(policy=MAIL_POLICY)).hexdigest()
+    yield from _walk_message(message, root, (), frozenset({digest}), ())
+
+
+def _unparsed_message(
+    box: mailbox.mbox,
+    key: str,
+    root: tuple[AncestryNode, ...],
+    error: Exception,
+) -> Iterator[MailLeaf]:
+    """Keep the raw message and make the run partial when parsing it failed."""
+
+    with closing(box.get_file(key)) as stream:
+        raw = stream.read()
+    yield MailLeaf(
+        logical_name="unparsed-message.eml",
+        ancestry=root,
+        metadata={},
+        diagnostics=(Diagnostic(Reason.PROCESSING_ERROR.value, type(error).__name__),),
+        payload=raw,
+        attached_message=True,
+    )
+    yield MailLeaf(
+        logical_name="unparsed-message-parts.bin",
+        ancestry=root,
+        metadata={},
+        diagnostics=(Diagnostic(Reason.PROCESSING_ERROR.value, type(error).__name__),),
+        payload=None,
+        reason=Reason.PROCESSING_ERROR,
+    )
+
+
+def _open_mbox(
+    path: Path,
+    identity: os.stat_result | None,
+    *,
+    factory: Callable[[_GetFileReturn], mailbox.mboxMessage] | None = None,
+) -> mailbox.mbox:
+    box = mailbox.mbox(path, factory=factory or _parse_mailbox_message, create=False)
     try:
         handle = getattr(box, "_file", None)
         if identity is not None and handle is None:
@@ -150,18 +200,28 @@ def iter_message_path(
     ancestry: tuple[AncestryNode, ...],
     digest: str,
 ) -> Iterator[MailLeaf]:
-    """Traverse a bounded staged RFC 5322 message without a second raw copy."""
+    """Traverse a bounded staged RFC 5322 message."""
 
-    with path.open("rb") as stream:
-        message = BytesParser(policy=MAIL_POLICY).parse(stream)
+    # ``parse`` reads through universal newlines and would rewrite CR and CRLF
+    # inside 8bit and binary attachments; ``parsebytes`` keeps them exact.
+    message = BytesParser(policy=MAIL_POLICY).parsebytes(path.read_bytes())
     yield from _walk_message(message, ancestry, (), frozenset({digest}), ())
 
 
 def _parse_mailbox_message(stream: _GetFileReturn) -> mailbox.mboxMessage:
-    # mailbox and email expose different private stream protocols in typeshed even
-    # though mailbox's proxy implements the binary interface BytesParser consumes.
-    parsed = BytesParser(policy=MAIL_POLICY).parse(cast("Any", stream))
+    # See iter_message_path: only parsebytes preserves attachment line endings.
+    parsed = BytesParser(policy=MAIL_POLICY).parsebytes(_stream_bytes(stream))
     return mailbox.mboxMessage(parsed)
+
+
+def _parse_mailbox_headers(stream: _GetFileReturn) -> mailbox.mboxMessage:
+    parsed = BytesHeaderParser(policy=MAIL_POLICY).parsebytes(_stream_bytes(stream))
+    return mailbox.mboxMessage(parsed)
+
+
+def _stream_bytes(stream: _GetFileReturn) -> bytes:
+    # mailbox's proxy is a binary reader, which typeshed cannot express here.
+    return cast("bytes", cast("Any", stream).read())
 
 
 def _has_message_evidence(message: Message) -> bool:

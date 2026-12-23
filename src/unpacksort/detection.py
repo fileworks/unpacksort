@@ -8,14 +8,81 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 import pikepdf
 
 from unpacksort.models import DetectionMethod, DetectionResult, Group, Reason
 
-REGISTRY_VERSION = 1
+REGISTRY_VERSION = 2
 MARKER_LIMIT = 64 * 1024
 MIN_FTYP_HEADER = 12
+COMPRESSED_TAR_SUFFIXES = frozenset(
+    {".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".gz", ".bz2", ".xz", ".zst"}
+)
+TAR_SUFFIXES = (
+    ".tar",
+    ".tgz",
+    ".tbz",
+    ".tbz2",
+    ".txz",
+    ".tzst",
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+)
+
+# Camera RAW formats that share the TIFF signature. Their structure rarely names
+# the format, so a RAW extension on TIFF-structured content is kept.
+TIFF_RAW: dict[str, str] = {
+    ".3fr": "image/x-hasselblad-3fr",
+    ".arw": "image/x-sony-arw",
+    ".cr2": "image/x-canon-cr2",
+    ".dcr": "image/x-kodak-dcr",
+    ".dng": "image/x-adobe-dng",
+    ".erf": "image/x-epson-erf",
+    ".iiq": "image/x-phaseone-iiq",
+    ".kdc": "image/x-kodak-kdc",
+    ".mef": "image/x-mamiya-mef",
+    ".mos": "image/x-leaf-mos",
+    ".nef": "image/x-nikon-nef",
+    ".nrw": "image/x-nikon-nrw",
+    ".pef": "image/x-pentax-pef",
+    ".rwl": "image/x-leica-rwl",
+    ".sr2": "image/x-sony-sr2",
+    ".srf": "image/x-sony-srf",
+    ".srw": "image/x-samsung-srw",
+}
+DNG_VERSION_TAG = 0xC612
+
+# ISO base media: one container signature, many formats. Each entry is the
+# canonical type followed by other extensions that are correct for the family.
+_HEIF = ("image/heic", Group.IMAGES, ".heic", frozenset({".heic", ".heif", ".hif"}))
+_AVIF = ("image/avif", Group.IMAGES, ".avif", frozenset({".avif"}))
+_CR3 = ("image/x-canon-cr3", Group.IMAGES, ".cr3", frozenset({".cr3"}))
+_VIDEO_EXTENSIONS = frozenset({".mp4", ".m4v", ".mov", ".qt", ".3gp", ".3g2"})
+_AUDIO_EXTENSIONS = frozenset({".m4a", ".m4b", ".m4p", ".m4r"})
+_M4A = ("audio/mp4", Group.AUDIO, ".m4a", _AUDIO_EXTENSIONS)
+_MOV = ("video/quicktime", Group.VIDEO, ".mov", _VIDEO_EXTENSIONS)
+_M4V = ("video/x-m4v", Group.VIDEO, ".m4v", _VIDEO_EXTENSIONS)
+_3GP = ("video/3gpp", Group.VIDEO, ".3gp", _VIDEO_EXTENSIONS)
+FTYP_BRANDS: dict[bytes, tuple[str, Group, str, frozenset[str]]] = {
+    **dict.fromkeys(
+        (b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"hevm", b"hevs"), _HEIF
+    ),
+    **dict.fromkeys((b"avif", b"avis"), _AVIF),
+    b"crx ": _CR3,
+    b"M4A ": _M4A,
+    b"M4B ": ("audio/mp4", Group.AUDIO, ".m4b", _AUDIO_EXTENSIONS),
+    b"M4P ": ("audio/mp4", Group.AUDIO, ".m4p", _AUDIO_EXTENSIONS),
+    b"qt  ": _MOV,
+    b"M4V ": _M4V,
+    b"M4VH": _M4V,
+    b"M4VP": _M4V,
+}
+# Brands that only say "HEIF structure"; the compatible brands name the codec.
+GENERIC_HEIF_BRANDS = frozenset({b"mif1", b"msf1", b"mif2", b"miaf"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,22 +272,22 @@ def detect(path: Path, logical_name: str) -> DetectionResult:
             DetectionMethod.STRUCTURE,
             container="zip",
         )
-    if _is_tar(path, suffix):
+    if _is_tar(path, logical_name):
         return DetectionResult(
             "application/x-tar",
             Group.OTHER,
-            ".tar",
+            suffix if suffix in COMPRESSED_TAR_SUFFIXES else ".tar",
             DetectionMethod.STRUCTURE,
             container="tar",
         )
     if head.startswith(b"%PDF-") or suffix == ".pdf":
         return _detect_pdf(path)
+    if head.startswith((b"II*\x00", b"MM\x00*")):
+        return _detect_tiff(head, suffix)
     signatures: tuple[tuple[bytes, str, Group, str], ...] = (
         (b"\x89PNG\r\n\x1a\n", "image/png", Group.IMAGES, ".png"),
         (b"\xff\xd8\xff", "image/jpeg", Group.IMAGES, ".jpg"),
         (b"GIF8", "image/gif", Group.IMAGES, ".gif"),
-        (b"II*\x00", "image/tiff", Group.IMAGES, ".tif"),
-        (b"MM\x00*", "image/tiff", Group.IMAGES, ".tif"),
         (b"ID3", "audio/mpeg", Group.AUDIO, ".mp3"),
         (b"fLaC", "audio/flac", Group.AUDIO, ".flac"),
         (b"SQLite format 3\x00", "application/vnd.sqlite3", Group.DATA, ".sqlite"),
@@ -229,11 +296,8 @@ def detect(path: Path, logical_name: str) -> DetectionResult:
     )
     for signature, media_type, group, extension in signatures:
         if head.startswith(signature):
-            if media_type == "application/json":
-                try:
-                    json.loads(path.read_text(encoding="utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    continue
+            if media_type == "application/json" and not _is_json(path):
+                continue
             return DetectionResult(
                 media_type,
                 group,
@@ -241,7 +305,7 @@ def detect(path: Path, logical_name: str) -> DetectionResult:
                 DetectionMethod.SIGNATURE,
             )
     if len(head) >= MIN_FTYP_HEADER and head[4:8] == b"ftyp":
-        return DetectionResult("video/mp4", Group.VIDEO, ".mp4", DetectionMethod.SIGNATURE)
+        return _detect_iso_media(head, suffix)
     if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
         return DetectionResult("audio/wav", Group.AUDIO, ".wav", DetectionMethod.SIGNATURE)
     fallback = EXTENSIONS.get(suffix)
@@ -253,6 +317,89 @@ def detect(path: Path, logical_name: str) -> DetectionResult:
         Group.OTHER,
         suffix or ".bin",
         DetectionMethod.UNKNOWN,
+    )
+
+
+def _is_json(path: Path) -> bool:
+    try:
+        json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError, MemoryError):
+        # ValueError covers bad UTF-8, bad JSON and integers beyond Python's
+        # digit limit. All of them only mean "not provably JSON".
+        return False
+    return True
+
+
+def _detect_tiff(head: bytes, suffix: str) -> DetectionResult:
+    extension = ".tif"
+    if suffix in TIFF_RAW:
+        extension = suffix
+    elif head[8:10] == b"CR":
+        extension = ".cr2"
+    elif _has_dng_version(head):
+        extension = ".dng"
+    return DetectionResult(
+        TIFF_RAW.get(extension, "image/tiff"),
+        Group.IMAGES,
+        extension,
+        DetectionMethod.SIGNATURE,
+    )
+
+
+def _has_dng_version(head: bytes) -> bool:
+    """Look for DNGVersion in the first image directory, if it is in *head*."""
+
+    order: Literal["little", "big"] = "little" if head.startswith(b"II") else "big"
+    directory = int.from_bytes(head[4:8], order)
+    count = int.from_bytes(head[directory : directory + 2], order)
+    entries = head[directory + 2 : directory + 2 + count * 12]
+    return any(
+        int.from_bytes(entries[index : index + 2], order) == DNG_VERSION_TAG
+        for index in range(0, len(entries), 12)
+    )
+
+
+def _detect_iso_media(head: bytes, suffix: str) -> DetectionResult:
+    """Name the format behind an ``ftyp`` box from its brands.
+
+    The extension is replaced only when it contradicts the brands. A generic
+    brand such as ``isom`` cannot tell the formats apart, so any ISO media
+    extension is kept there.
+    """
+
+    box = head[: max(MIN_FTYP_HEADER, int.from_bytes(head[:4], "big"))]
+    major = box[8:12]
+    compatible = [box[index : index + 4] for index in range(16, len(box) - 3, 4)]
+    known = FTYP_BRANDS.get(major)
+    if known is None and major.startswith((b"3gp", b"3g2")):
+        known = _3GP
+    if known is None and major in GENERIC_HEIF_BRANDS:
+        images = (FTYP_BRANDS.get(brand) for brand in compatible)
+        known = next(
+            (item for item in images if item is not None and item[1] is Group.IMAGES),
+            ("image/heif", Group.IMAGES, ".heif", _HEIF[3] | _AVIF[3]),
+        )
+    if known is None:
+        if suffix in _AUDIO_EXTENSIONS:
+            known = _M4A
+        elif suffix in _HEIF[3]:
+            known = _HEIF
+        else:
+            known = {
+                ".avif": _AVIF,
+                ".cr3": _CR3,
+                ".mov": _MOV,
+                ".qt": _MOV,
+                ".m4v": _M4V,
+                ".3gp": _3GP,
+                ".3g2": _3GP,
+            }.get(suffix, ("video/mp4", Group.VIDEO, ".mp4", _VIDEO_EXTENSIONS))
+    media_type, group, extension, accepted = known
+    return DetectionResult(
+        media_type,
+        group,
+        suffix if suffix in accepted else extension,
+        DetectionMethod.SIGNATURE,
     )
 
 
@@ -279,14 +426,15 @@ def _detect_pdf(path: Path) -> DetectionResult:
     return DetectionResult("application/pdf", Group.PDF, ".pdf", DetectionMethod.PARSER)
 
 
-def _is_tar(path: Path, suffix: str) -> bool:
-    if suffix in {".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst"}:
-        return True
-    if path.name.casefold().endswith((".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst")):
+def _is_tar(path: Path, logical_name: str) -> bool:
+    if logical_name.casefold().endswith(TAR_SUFFIXES):
         return True
     try:
-        return tarfile.is_tarfile(path)
-    except OSError:
+        with tarfile.open(path) as archive:
+            # ``is_tarfile`` also accepts a file that merely starts with 512 zero
+            # bytes (disk images, sparse data) as an archive without members.
+            return archive.next() is not None
+    except Exception:  # noqa: BLE001 - damaged gzip/xz raises zlib and lzma errors here
         return False
 
 
@@ -311,6 +459,6 @@ def _detect_zip_package(path: Path) -> DetectionResult | None:
                         profile.extension,
                         DetectionMethod.PACKAGE_PROFILE,
                     )
-    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
+    except Exception:  # noqa: BLE001 - the ZIP adapter reports the damage with a reason
         return None
     return None
