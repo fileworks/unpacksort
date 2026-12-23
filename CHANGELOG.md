@@ -9,6 +9,8 @@
   archives without files are published as they are; damaged, truncated or
   concatenated TARs and bad gzip/bzip2/xz/zstd streams make the result partial
   and keep the original. Multi-frame zstd TARs are read completely.
+- A body-only message is kept as `message.eml` when other messages in the same
+  mailbox have attachments.
 - One damaged archive, deeply nested mail or unusual JSON file no longer aborts
   the run. The file is kept with the new reason `processing_error` where no more
   specific reason applies. A full disk is reported as fatal, not as a corrupt archive.

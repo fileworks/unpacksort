@@ -104,8 +104,9 @@ filename/name parameter, or Content-ID are display bodies. Every other leaf is
 recovered. A message or mbox file that yields no recovered leaf, such as a mail
 with only a display body or a plain letter with `Date:` and `Subject:` lines, is
 published as the original file instead, so its text is not missing from the
-result. Display bodies of messages that do have other leaves are not published
-separately. Recovered leaves include:
+result. In a mailbox where other messages do have recovered leaves, such a message
+is published on its own as `message.eml`. Display bodies of messages that do have
+other leaves are not published separately. Recovered leaves include:
 
 - attached text;
 - named or unnamed inline images, styles, and resources;

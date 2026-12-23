@@ -82,21 +82,33 @@ def is_confirmed_message(path: Path) -> bool:
 
 
 def iter_mbox(path: Path, *, identity: os.stat_result | None = None) -> Iterator[MailLeaf]:
-    """Yield leaves in physical message and parser MIME order."""
+    """Yield leaves in physical message and parser MIME order.
+
+    A message with nothing but a display body is yielded whole, so its text is
+    not lost beside messages that do have parts. If no message has any part,
+    nothing is yielded and the caller keeps the mailbox itself.
+    """
 
     box = _open_mbox(path, identity)
     try:
-        found = False
+        found = extracted = False
+        body_only: list[tuple[str, tuple[AncestryNode, ...]]] = []
         for message_index, key in enumerate(box.iterkeys(), start=1):
             found = True
             message_id = f"message-{message_index:06d}"
             root = (AncestryNode("message", message_id),)
-            try:
-                yield from _iter_mailbox_message(box, key, root)
-            except OSError:
-                raise
-            except Exception as error:  # noqa: BLE001 - one message must not end the mailbox
-                yield from _unparsed_message(box, key, root, error)
+            empty = True
+            for leaf in _iter_contained_message(box, key, root):
+                empty = False
+                extracted = True
+                for waiting in body_only:
+                    yield _whole_message(box, *waiting)
+                body_only.clear()
+                yield leaf
+            if empty and extracted:
+                yield _whole_message(box, key, root)
+            elif empty:
+                body_only.append((key, root))
         if not found and path.stat().st_size:
             yield MailLeaf(
                 logical_name="unattributable-mail.bin",
@@ -108,6 +120,36 @@ def iter_mbox(path: Path, *, identity: os.stat_result | None = None) -> Iterator
             )
     finally:
         box.close()
+
+
+def _iter_contained_message(
+    box: mailbox.mbox,
+    key: str,
+    root: tuple[AncestryNode, ...],
+) -> Iterator[MailLeaf]:
+    try:
+        yield from _iter_mailbox_message(box, key, root)
+    except OSError:
+        raise
+    except Exception as error:  # noqa: BLE001 - one message must not end the mailbox
+        yield from _unparsed_message(box, key, root, error)
+
+
+def _whole_message(
+    box: mailbox.mbox,
+    key: str,
+    root: tuple[AncestryNode, ...],
+) -> MailLeaf:
+    with closing(box.get_file(key)) as stream:
+        raw = stream.read()
+    return MailLeaf(
+        logical_name="message.eml",
+        ancestry=root,
+        metadata={},
+        diagnostics=(),
+        payload=raw,
+        attached_message=True,
+    )
 
 
 def _iter_mailbox_message(

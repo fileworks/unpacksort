@@ -89,6 +89,27 @@ def test_mbox_with_only_bodies_keeps_the_original(tmp_path: Path) -> None:
     assert published == [box]
 
 
+@pytest.mark.parametrize("where", ["mail.mbox", "x.tar"])
+@pytest.mark.parametrize("body_first", [True, False])
+def test_body_only_message_beside_an_attachment_is_kept(
+    tmp_path: Path, where: str, body_first: bool
+) -> None:
+    letter = b"From: a@example.test\nSubject: s\n\nonly a body\n"
+    attachment = (
+        b"From: b@example.test\nSubject: t\nMIME-Version: 1.0\n"
+        b"Content-Type: application/octet-stream\n"
+        b"Content-Disposition: attachment; filename=a.bin\n\nDATA\n"
+    )
+    order = [letter, attachment] if body_first else [attachment, letter]
+    box = b"\n".join(b"From a Sat Jan 01 00:00:00 2022\n" + message for message in order)
+    payload = box if where == "mail.mbox" else _tar({"mail.mbox": box})
+    outcome, published, _records = _run(tmp_path, {where: payload})
+    assert outcome is ExitOutcome.SUCCESS
+    assert len(published) == 2
+    assert any(item.strip() == letter.strip() for item in published)
+    assert any(item.strip() == b"DATA" for item in published)
+
+
 def test_letter_inside_an_archive_keeps_the_original(tmp_path: Path) -> None:
     letter = b"Date: 3 May 2019\nSubject: Notice\n\nDear all, important text."
     _outcome, published, _records = _run(tmp_path, {"x.tar": _tar({"letter.txt": letter})})
