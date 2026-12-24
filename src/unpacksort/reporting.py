@@ -2,28 +2,70 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from unpacksort.journal import Journal, StateConflictError
 from unpacksort.models import ExitOutcome, Status
 from unpacksort.policy import Accounting, Policy
+from unpacksort.storage import PublicationError, commit_without_clobbering
+
+OUTPUT_NAMES = ("manifest.jsonl", "report.txt")
+
+
+def is_failure(record: dict[str, Any]) -> bool:
+    """Tell whether something about this record could not be processed.
+
+    A damaged file can have the bytes of a file that was published under another
+    name. It is then a duplicate, but its own problem still counts.
+    """
+
+    status = record["status"]
+    return bool(
+        status == Status.UNPROCESSED.value
+        or (status == Status.DUPLICATE.value and record.get("reason"))
+    )
 
 
 def outcome_for(plan: Iterable[dict[str, Any]]) -> ExitOutcome:
     """Derive success versus durable partial success."""
 
-    if any(record["status"] == Status.UNPROCESSED.value for record in plan):
+    if any(is_failure(record) for record in plan):
         return ExitOutcome.PARTIAL
     return ExitOutcome.SUCCESS
+
+
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def require_own_report(path: Path, journal: Journal, *, name: str | None = None) -> bool:
+    """Whether *path* exists; refuse it when it is not what this journal wrote."""
+
+    if not os.path.lexists(path):
+        return False
+    known = journal.report_digests(name or path.name)
+    if not known or path.is_symlink() or not path.is_file() or _file_digest(path) not in known:
+        msg = (
+            f"{name or path.name} in the destination is not from this run; move it away or choose "
+            "another destination"
+        )
+        raise StateConflictError(msg)
+    return True
 
 
 def write_outputs(
     destination: Path,
     *,
+    staging: Path,
+    journal: Journal,
     source: dict[str, str],
     policy: Policy,
     accounting: Accounting,
@@ -71,7 +113,7 @@ def write_outputs(
             groups[str(occurrence["detection"]["group"])] += 1
             if occurrence.get("reason"):
                 reasons[str(occurrence["reason"])] += 1
-            if status == Status.UNPROCESSED.value:
+            if is_failure(occurrence):
                 outcome = ExitOutcome.PARTIAL
             yield json.dumps(
                 {"record_type": "occurrence", **occurrence},
@@ -79,8 +121,8 @@ def write_outputs(
                 separators=(",", ":"),
             )
 
-    manifest = destination / "manifest.jsonl"
-    _atomic_lines(manifest, manifest_lines())
+    manifest = destination / OUTPUT_NAMES[0]
+    _atomic_lines(manifest, staging, manifest_lines(), journal)
 
     report_lines = [
         "unpacksort report",
@@ -108,27 +150,14 @@ def write_outputs(
         f"  run_bytes: {policy.max_run_bytes}",
         f"  expansion_ratio: {policy.max_expansion_ratio:g}",
     ]
-    report = destination / "report.txt"
-    _atomic_text(report, "\n".join(report_lines) + "\n")
+    report = destination / OUTPUT_NAMES[1]
+    _atomic_lines(report, staging, report_lines, journal)
     return manifest, report, outcome
 
 
-def _atomic_text(path: Path, text: str) -> None:
-    temporary = path.with_name(f".{path.name}.unpacksort.tmp")
-    temporary.unlink(missing_ok=True)
-    try:
-        with temporary.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def _atomic_lines(path: Path, lines: Iterable[str]) -> None:
-    temporary = path.with_name(f".{path.name}.unpacksort.tmp")
+def _atomic_lines(path: Path, staging: Path, lines: Iterable[str], journal: Journal) -> None:
+    # The private folder is on the same filesystem and holds no file of the user.
+    temporary = staging / f"blob-{path.name}.tmp"
     temporary.unlink(missing_ok=True)
     try:
         with temporary.open("x", encoding="utf-8", newline="\n") as stream:
@@ -137,7 +166,48 @@ def _atomic_lines(path: Path, lines: Iterable[str]) -> None:
                 stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(path)
+        digest = _file_digest(temporary)
+        # Recorded first: after an interruption the file is still known as ours.
+        journal.expect_report(path.name, digest)
+        previous = _take_own_report(path, staging, journal)
+        try:
+            commit_without_clobbering(temporary, path)
+        except BaseException:
+            if previous is not None:
+                _put_back(previous, path)
+            raise
+        journal.record_report(path.name, digest)
+        if previous is not None:
+            # Kept until the next run: a program can still save into the open file.
+            previous.replace(staging / f"previous-{path.name}")
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _take_own_report(path: Path, staging: Path, journal: Journal) -> Path | None:
+    """Move the earlier report aside, and prove there that it is the one we wrote.
+
+    Somebody can save notes into the report at any moment. Behind its name the
+    content could still change after the check; moved aside, it can not.
+    """
+    if not require_own_report(path, journal):
+        return None
+    # Not a "blob-" name: those are cleared at the next start, whatever they hold.
+    previous = staging / f"previous-{secrets.token_hex(8)}-{path.name}"
+    path.rename(previous)
+    try:
+        require_own_report(previous, journal, name=path.name)
+    except BaseException:
+        _put_back(previous, path)
+        raise
+    return previous
+
+
+def _put_back(previous: Path, path: Path) -> None:
+    """Return a report to its name, or beside it when a new file took that name."""
+    try:
+        commit_without_clobbering(previous, path)
+    except PublicationError:
+        kept = path.with_name(f"{path.stem}-kept-{secrets.token_hex(4)}{path.suffix}")
+        commit_without_clobbering(previous, kept)

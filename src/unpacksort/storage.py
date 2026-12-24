@@ -61,6 +61,18 @@ class BlobStore:
             if candidate.is_file():
                 candidate.unlink()
 
+    def require_no_replace_publication(self) -> None:
+        """Find out before a long run, not after it, whether files can be published."""
+
+        source = self.temp / "blob-link-probe.tmp"
+        target = self.temp / "blob-link-probe-2.tmp"
+        try:
+            source.touch()
+            commit_without_clobbering(source, target)
+        finally:
+            source.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
+
     def ingest_path(
         self,
         path: Path,
@@ -193,7 +205,7 @@ class BlobStore:
                     f"{written} ({written_size} bytes)"
                 )
                 raise PublicationError(mismatch)
-            _commit_without_clobbering(temporary, destination)
+            commit_without_clobbering(temporary, destination)
             _fsync_directory(destination.parent)
         except BaseException:
             if temporary is not None:
@@ -236,7 +248,7 @@ def _hash_closed_stage(path: Path) -> tuple[str, int]:
         return digest.hexdigest(), size
 
 
-def _commit_without_clobbering(temporary: Path, destination: Path) -> None:
+def commit_without_clobbering(temporary: Path, destination: Path) -> None:
     """Create *destination* as a second name for *temporary*, or fail closed.
 
     `os.link` is the only publication primitive used here: it creates the name

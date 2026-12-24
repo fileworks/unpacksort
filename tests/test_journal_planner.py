@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from unpacksort.journal import Journal, StateConflictError
@@ -189,7 +189,8 @@ def test_streamed_repeated_names_use_bounded_candidate_lookups(
         "documents/invoice.pdf" if index == 0 else f"documents/invoice_{index}.pdf"
         for index in range(total)
     ]
-    assert candidate_lookups == total
+    # One lookup for each name and one for the folder that holds them.
+    assert candidate_lookups == total + 1
 
 
 def test_hierarchy_is_portable_and_pdf_only_does_not_publish_unprocessed() -> None:
@@ -250,6 +251,7 @@ def test_occurrence_records_are_valid_json(tmp_path: Path) -> None:
     assert record["detection"]["group"] == "documents"
 
 
+@settings(deadline=None)  # a busy computer is not a mistake in the plan
 @given(st.lists(st.sampled_from(["a", "b", "c"]), min_size=1, max_size=12))
 def test_flatten_dedup_and_suffixes_are_ordered_by_provenance(digests: list[str]) -> None:
     records = [

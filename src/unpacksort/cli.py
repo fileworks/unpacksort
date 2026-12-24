@@ -11,7 +11,7 @@ import typer
 from unpacksort import __version__
 from unpacksort.engine import Processor
 from unpacksort.journal import StateConflictError
-from unpacksort.logging_config import configure_logging
+from unpacksort.logging_config import LOG_BACKUPS, configure_logging, tolerate_unprintable_output
 from unpacksort.mail import is_confirmed_mbox
 from unpacksort.models import ExitOutcome
 from unpacksort.policy import GIB, Policy
@@ -108,6 +108,7 @@ def main(
     """Recover content into deterministic type groups."""
 
     del version
+    tolerate_unprintable_output()
     try:
         policy = Policy(
             layout="flatten" if flatten else "hierarchy",
@@ -125,6 +126,7 @@ def main(
         # Only a valid invocation may create a logfile: a rejected one must not
         # leave unpacksort.log beside a destination the user mistyped.
         logfile = log_file or destination.parent / "unpacksort.log"
+        _validate_logfile(logfile, source, destination)
         configure_logging(logfile, verbose=verbose)
         logging.getLogger(__name__).info("unpacksort started; logfile=%s", logfile)
     except (OSError, ValueError) as error:
@@ -189,6 +191,21 @@ def _validate_paths(source: Path, destination: Path) -> None:
     if destination.exists() and destination_resolved in source_resolved.parents:
         msg = "source cannot be inside the destination"
         raise ValueError(msg)
+
+
+def _validate_logfile(logfile: Path, source: Path, destination: Path) -> None:
+    """Keep the log, which is appended to and rotated, away from every other file."""
+
+    resolved = logfile.resolve()
+    for name, tree in (("source", source), ("destination", destination)):
+        if any(paths_alias(parent, tree) for parent in (resolved, *resolved.parents)):
+            msg = f"the logfile cannot be in the {name}: {logfile}"
+            raise ValueError(msg)
+    for number in range(LOG_BACKUPS + 1):
+        path = resolved.with_name(f"{resolved.name}.{number}") if number else resolved
+        if path.exists() and (not path.is_file() or path.stat().st_nlink > 1):
+            msg = f"the logfile must be a file with a single name: {path}"
+            raise ValueError(msg)
 
 
 def run() -> None:

@@ -95,12 +95,15 @@ class ZipAdapter:
             with zipfile.ZipFile(blob.path) as archive:
                 infos = archive.infolist()
                 _check_container_count(len(infos), policy)
+                _refuse_hidden_zip(blob.path, infos, archive.start_dir)
                 ordered = sorted(
                     enumerate(infos),
                     key=lambda pair: (*portable_text_key(pair[1].filename), pair[0]),
                 )
                 for _index, info in ordered:
                     if info.is_dir():
+                        if info.file_size:  # a folder cannot hold bytes of its own
+                            raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
                         continue
                     _check_name(info.filename)
                     mode = info.external_attr >> 16
@@ -125,6 +128,7 @@ class ZipAdapter:
                         budgets,
                         compressed_size=info.compress_size,
                     )
+                    # Reading to the end also verifies the checksum of the member.
                     with archive.open(info) as stream:
                         member_blob = store.ingest_stream(
                             stream,
@@ -142,9 +146,6 @@ class ZipAdapter:
                             blob=member_blob,
                         ),
                     )
-                bad_member = archive.testzip()
-                if bad_member is not None:
-                    raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
         except (ContainerFailureError, *FATAL_ERRORS):
             raise
         except LimitExceededError as error:
@@ -162,6 +163,20 @@ class ZipAdapter:
         return staged
 
 
+def _refuse_hidden_zip(path: Path, infos: list[zipfile.ZipInfo], directory: int) -> None:
+    """Refuse a file that starts with another ZIP, whose members nothing would list.
+
+    ``zipfile`` reads the last directory only. Other data in front, such as the
+    program of a self-extracting archive, holds no members and is accepted.
+    """
+
+    first = min((info.header_offset for info in infos), default=directory)
+    if first > 0:
+        with path.open("rb") as stream:
+            if stream.read(4) in {b"PK\x03\x04", b"PK\x05\x06"}:
+                raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
+
+
 class TarAdapter:
     """TAR adapter for plain, gzip, bzip2, xz, and zstandard streams."""
 
@@ -176,7 +191,7 @@ class TarAdapter:
         """Stage a TAR subtree only after every member passes."""
         try:
             with _open_tar(blob, store, policy) as archive:
-                infos = _bounded_tar_members(archive, policy, budgets)
+                infos = _bounded_tar_members(archive, blob.size, policy, budgets)
                 ordered = sorted(
                     enumerate(infos),
                     key=lambda pair: (*portable_text_key(pair[1].name), pair[0]),
@@ -223,7 +238,7 @@ class TarAdapter:
                             blob=member_blob,
                         ),
                     )
-                _require_tar_end(archive, policy)
+                _require_tar_end(archive, blob.size, policy)
         except (ContainerFailureError, *FATAL_ERRORS):
             raise
         except LimitExceededError as error:
@@ -473,6 +488,7 @@ def _open_tar(blob: Blob, store: BlobStore, policy: Policy) -> _TarContext:
                 observed += len(chunk)
                 if observed > policy.max_container_bytes:
                     raise LimitExceededError(Reason.CONTAINER_SIZE_LIMIT)
+                _check_expansion(observed, blob.size, policy)
                 with staging_writes():
                     target.write(chunk)
         with blob.path.open("rb") as source:
@@ -485,6 +501,7 @@ def _open_tar(blob: Blob, store: BlobStore, policy: Policy) -> _TarContext:
 
 def _bounded_tar_members(
     archive: tarfile.TarFile,
+    compressed: int,
     policy: Policy,
     budgets: tuple[ContainerAccounting, ...],
 ) -> list[tarfile.TarInfo]:
@@ -495,15 +512,18 @@ def _bounded_tar_members(
     while (info := archive.next()) is not None:
         infos.append(info)
         _check_container_count(len(infos), policy)
+        _check_expansion(info.offset_data, compressed, policy)
         if info.isreg():
             _check_declared(info.size, None, policy)
+            # Before the next header is read, which unpacks everything up to it.
+            _check_expansion(info.offset_data + info.size, compressed, policy)
             declared += info.size
             for budget in budgets:
                 budget.preflight(declared)
     return infos
 
 
-def _require_tar_end(archive: tarfile.TarFile, policy: Policy) -> None:
+def _require_tar_end(archive: tarfile.TarFile, compressed: int, policy: Policy) -> None:
     """Prove that listing stopped at the end marker and read the stream to its end.
 
     ``tarfile`` stops without an error at a damaged header or a truncated file,
@@ -522,6 +542,7 @@ def _require_tar_end(archive: tarfile.TarFile, policy: Policy) -> None:
             raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
         if observed > policy.max_container_bytes:
             raise ContainerFailureError(Reason.CONTAINER_SIZE_LIMIT)
+        _check_expansion(archive.offset + observed, compressed, policy)
     if observed < TAR_BLOCK:
         raise ContainerFailureError(Reason.CORRUPT_ARCHIVE)
 
@@ -571,10 +592,13 @@ def _check_declared(
 ) -> None:
     if size > policy.max_member_bytes:
         raise ContainerFailureError(Reason.MEMBER_SIZE_LIMIT)
-    if size and compressed is not None:
-        denominator = max(1, compressed)
-        if size / denominator > policy.max_expansion_ratio:
-            raise ContainerFailureError(Reason.EXPANSION_RATIO_LIMIT)
+    if compressed is not None:
+        _check_expansion(size, compressed, policy)
+
+
+def _check_expansion(size: int, compressed: int, policy: Policy) -> None:
+    if size / max(1, compressed) > policy.max_expansion_ratio:
+        raise ContainerFailureError(Reason.EXPANSION_RATIO_LIMIT)
 
 
 def _preflight_declared(
@@ -627,7 +651,5 @@ def _check_observed(members: list[Member], policy: Policy) -> None:
     if total > policy.max_container_bytes:
         raise ContainerFailureError(Reason.CONTAINER_SIZE_LIMIT)
     for member in members:
-        if member.compressed_size is not None and member.blob.size:
-            denominator = max(1, member.compressed_size)
-            if member.blob.size / denominator > policy.max_expansion_ratio:
-                raise ContainerFailureError(Reason.EXPANSION_RATIO_LIMIT)
+        if member.compressed_size is not None:
+            _check_expansion(member.blob.size, member.compressed_size, policy)

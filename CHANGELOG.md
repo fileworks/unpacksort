@@ -16,7 +16,20 @@
   specific reason applies. A full disk is reported as fatal, not as a corrupt archive.
 - HEIC, AVIF, M4A, MOV, CR3 and TIFF-based RAW files keep their type and extension.
 - `8bit` and `binary` mail attachments keep their exact line endings.
-- The TAR member limit stops the listing instead of being checked afterwards.
+- The TAR member limit stops the listing instead of being checked afterwards, and
+  the expansion limit applies to compressed TARs.
+- A changed source is always recognised, so an old result is never reused for it.
+- `report.txt` and `manifest.jsonl` from elsewhere, or edited by you, are never
+  replaced. The logfile
+  cannot be placed in the source or the destination.
+- A ZIP that starts with another ZIP, or has a folder entry with contents, makes the
+  result partial.
+- Attached messages keep their original bytes; those sent as base64 or
+  quoted-printable are decoded, with their own attachments.
+- A damaged file with the bytes of another file still makes the result partial.
+- A file and a folder of the same name are both published.
+- A drive without hard links, such as exFAT, is reported before the run.
+- Finish normally when a Windows console cannot show a character of the output.
 
 ## [1.0.2] (2026-11-03)
 

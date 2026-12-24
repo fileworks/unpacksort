@@ -120,8 +120,9 @@ headers, parser defects, generated name, and full ancestry remain in the
 manifest. The bytes of `8bit` and `binary` attachments are kept exactly,
 including CR and CRLF.
 
-An attached `message/rfc822` is both emitted as `.eml` and traversed for its own
-non-body parts. Repeated bytes retain independent occurrence provenance.
+An attached `message/rfc822` is both emitted as `.eml`, with its original bytes,
+and traversed for its own non-body parts. An attached message that was sent as
+base64 or quoted-printable is decoded first. Repeated bytes retain independent occurrence provenance.
 Ancestor SHA-256 cycles and excessive combined mail/archive depth stop with a
 stable reason rather than recurring indefinitely. Unattributable mailbox bytes
 and failed transfer decoding make the result partial; they are never silently
@@ -148,7 +149,9 @@ expanded; a structural document with a misleading name remains one native file.
 RAR is signature-recognized but deliberately unsupported. In normal mode it is
 deduplicated under `archives/unprocessed` with `unsupported_rar`. An encrypted,
 corrupt, unsafe, cyclic, or limit-failed container invalidates all tentative
-descendants and is retained the same way. A TAR counts as corrupt unless its
+descendants and is retained the same way. A ZIP counts as corrupt when it starts
+with another ZIP or when a folder entry holds bytes, because those contents would
+be missing without a notice. A TAR counts as corrupt unless its
 end marker follows the last member and the rest of the file is empty: a damaged
 header, a truncated file and appended data all make the result partial. Compressed
 TARs are read to the end so that their checksums are verified. A valid archive
@@ -173,6 +176,12 @@ Defaults are visible in `unpacksort --help` and stored in the policy fingerprint
 | Logical expanded bytes per run | 100 GiB | `--max-run-bytes` |
 | Declared or observed expansion ratio | 1,000:1 | `--max-expansion-ratio` |
 
+The container limits apply to archives, messages and nested mailboxes. A mailbox
+that is the source itself, or lies in the source folder, is treated like a folder:
+only the limits per member and per run apply, so that one large mailbox is not
+rejected as a whole. The expansion ratio of a compressed TAR is measured over the
+whole archive.
+
 All overrides must be positive and internally consistent. Declared metadata is
 checked before reads; observed streaming counts remain authoritative. Repeated
 or deduplicated logical members are charged each time. A limit failure is
@@ -192,8 +201,15 @@ Each destination owns private state:
 Discovery commits complete content-addressed blobs and provenance to the
 versioned SQLite journal. Temporary blobs are fsynced and atomically renamed.
 Only after discovery completes does the planner freeze canonical occurrences
-and public paths. Every public file, `manifest.jsonl`, and `report.txt` is
-written through atomic replacement.
+and public paths. Every public file is first written completely beside its final
+name, checked, and then given that name with a hard link, which never replaces an
+existing file. The destination therefore needs a filesystem with hard links, such
+as NTFS, APFS, ext4 or Btrfs. exFAT, FAT32 and some network shares do not have
+them; the run then stops with exit code `4` before it reads the source any further. Use a
+folder on a suitable drive and copy the finished result to the other disk.
+`manifest.jsonl` and `report.txt` are replaced in one step, but only if this
+journal wrote them: files of the same names from elsewhere stop the run with exit
+code `3`.
 
 After an interruption, run the identical command. Complete blobs and the frozen
 plan are reused; unmistakably incomplete private temporary files are removed.
@@ -244,7 +260,8 @@ the destination, manifest, report, and outcome.
 Typed progress covers fingerprint, discovery/expansion, planning, publication,
 reporting, and completion. It is rate-limited during active work and emits a
 five-second heartbeat during silence. The same records reach a bounded rotating
-log beside the destination by default; use `--log-file PATH` to relocate it and
+log beside the destination by default; use `--log-file PATH` to relocate it, but
+not into the source or the destination, and
 `--verbose` for debug diagnostics. The final record is flushed on success,
 partial success, interruption, and fatal failure.
 

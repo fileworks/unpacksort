@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import binascii
 import hashlib
 import mailbox
 import os
+import re
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
@@ -27,6 +29,8 @@ MAIL_POLICY = policy.default.clone(
 IDENTITY_HEADERS = ("message-id", "date", "from", "to", "subject")
 MIN_IDENTITY_HEADERS = 2
 RECOGNITION_BYTES = 64 * 1024
+_LINE_END = rb"(?:\r\n|\n|\r(?!\n))"
+_BODY_START = re.compile(rb"\A" + _LINE_END + rb"|" + _LINE_END + rb"{2}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,8 +172,10 @@ def _iter_mailbox_message(
             reason=Reason.UNATTRIBUTABLE_MAIL_BYTES,
         )
         return
-    digest = hashlib.sha256(message.as_bytes(policy=MAIL_POLICY)).hexdigest()
-    yield from _walk_message(message, root, (), frozenset({digest}), ())
+    with closing(box.get_file(key)) as stream:
+        raw = stream.read()
+    digest = hashlib.sha256(raw).hexdigest()
+    yield from _walk_message(message, raw, root, (), frozenset({digest}), ())
 
 
 def _unparsed_message(
@@ -234,7 +240,7 @@ def iter_message(payload: bytes, ancestry: tuple[AncestryNode, ...]) -> Iterator
 
     message = BytesParser(policy=MAIL_POLICY).parsebytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
-    yield from _walk_message(message, ancestry, (), frozenset({digest}), ())
+    yield from _walk_message(message, payload, ancestry, (), frozenset({digest}), ())
 
 
 def iter_message_path(
@@ -246,8 +252,9 @@ def iter_message_path(
 
     # ``parse`` reads through universal newlines and would rewrite CR and CRLF
     # inside 8bit and binary attachments; ``parsebytes`` keeps them exact.
-    message = BytesParser(policy=MAIL_POLICY).parsebytes(path.read_bytes())
-    yield from _walk_message(message, ancestry, (), frozenset({digest}), ())
+    raw = path.read_bytes()
+    message = BytesParser(policy=MAIL_POLICY).parsebytes(raw)
+    yield from _walk_message(message, raw, ancestry, (), frozenset({digest}), ())
 
 
 def _parse_mailbox_message(stream: _GetFileReturn) -> mailbox.mboxMessage:
@@ -273,8 +280,75 @@ def _has_message_evidence(message: Message) -> bool:
     return identity_count >= MIN_IDENTITY_HEADERS or (identity_count >= 1 and structural)
 
 
+def _body(raw: bytes) -> bytes | None:
+    start = _BODY_START.search(raw)
+    return None if start is None else raw[start.end() :]
+
+
+def _raw_parts(message: Message, raw: bytes | None, count: int) -> list[bytes | None]:
+    """Cut the original bytes of every part out of a multipart message.
+
+    The parser does not keep them, and writing a parsed message again changes
+    line ends. Parts are only cut where an attached message needs them.
+    """
+
+    unknown: list[bytes | None] = [None] * count
+    boundary = message.get_boundary()
+    if (
+        raw is None
+        or not boundary
+        or not any(part.get_content_type() == "message/rfc822" for part in message.walk())
+        or (body := _body(raw)) is None
+    ):
+        return unknown
+    separator = re.compile(
+        rb"(?:\A|(?<=\n)|(?<=\r)(?!\n))--"
+        + re.escape(boundary.encode("utf-8", "surrogateescape"))
+        + rb"(--)?[ \t]*(?:\r\n|\r|\n|\Z)"
+    )
+    parts: list[bytes | None] = []
+    start: int | None = None
+    for match in separator.finditer(body):
+        if start is not None:
+            parts.append(re.sub(rb"(?:\r\n|\r|\n)\Z", b"", body[start : match.start()]))
+        start = None if match[1] else match.end()
+        if match[1]:
+            break
+    if start is not None:
+        parts.append(body[start:])
+    return parts if len(parts) == count else unknown
+
+
+def _attached_message(
+    part: Message, child: Message, raw: bytes | None
+) -> tuple[Message, bytes] | None:
+    """Return an attached message with its bytes, or None if they cannot be decoded."""
+
+    written = child.as_bytes(policy=MAIL_POLICY)
+    body = None if raw is None else _body(raw)
+    if body is not None:
+        # The cut is only trusted when it holds the same message as the parser's.
+        parsed = BytesParser(policy=MAIL_POLICY).parsebytes(body)
+        # It can leave a line end from before the boundary in a damaged message.
+        if parsed.as_bytes(policy=MAIL_POLICY).rstrip(b"\r\n") != written.rstrip(b"\r\n"):
+            body = None
+    payload = written if body is None else body
+    encoding = str(part.get("Content-Transfer-Encoding", "")).strip().casefold()
+    if encoding == "base64" and not _has_message_evidence(child):
+        try:
+            payload = binascii.a2b_base64(re.sub(rb"\s", b"", payload), strict_mode=True)
+        except binascii.Error:
+            return None
+    elif encoding == "quoted-printable":
+        payload = binascii.a2b_qp(payload)
+    else:
+        return child, payload
+    return BytesParser(policy=MAIL_POLICY).parsebytes(payload), payload
+
+
 def _walk_message(
     message: Message,
+    raw: bytes | None,
     ancestry: tuple[AncestryNode, ...],
     part_path: tuple[int, ...],
     ancestor_digests: frozenset[str],
@@ -294,16 +368,30 @@ def _walk_message(
                 continue
             child_path = (*part_path, child_index)
             part_identifier = _part_identifier(child_path)
-            raw = child.as_bytes(policy=MAIL_POLICY)
-            digest = hashlib.sha256(raw).hexdigest()
             node = AncestryNode("mime_part", part_identifier, "attached-message.eml")
             metadata = _part_metadata(message, headers, part_identifier)
+            decoded_message = _attached_message(message, child, raw)
+            if decoded_message is None:
+                yield MailLeaf(
+                    logical_name="attached-message.eml",
+                    ancestry=(*ancestry, node),
+                    metadata=metadata,
+                    diagnostics=(
+                        *node_diagnostics,
+                        Diagnostic(Reason.TRANSFER_DECODE_FAILED.value),
+                    ),
+                    payload=None,
+                    reason=Reason.TRANSFER_DECODE_FAILED,
+                )
+                continue
+            attached_message, payload = decoded_message
+            digest = hashlib.sha256(payload).hexdigest()
             yield MailLeaf(
                 logical_name="attached-message.eml",
                 ancestry=(*ancestry, node),
                 metadata=metadata,
                 diagnostics=node_diagnostics,
-                payload=raw,
+                payload=payload,
                 attached_message=True,
             )
             if digest in ancestor_digests:
@@ -318,7 +406,8 @@ def _walk_message(
                 continue
             nested = AncestryNode("message", f"{part_identifier}-message")
             yield from _walk_message(
-                child,
+                attached_message,
+                payload,
                 (*ancestry, node, nested),
                 (),
                 ancestor_digests | {digest},
@@ -327,10 +416,12 @@ def _walk_message(
         return
     if message.is_multipart():
         payloads = children if isinstance(children, list) else []
+        raw_parts = _raw_parts(message, raw, len(payloads))
         for child_index, child in enumerate(payloads, start=1):
             if isinstance(child, Message):
                 yield from _walk_message(
                     child,
+                    raw_parts[child_index - 1],
                     ancestry,
                     (*part_path, child_index),
                     ancestor_digests,

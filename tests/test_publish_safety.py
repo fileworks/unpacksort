@@ -28,8 +28,8 @@ from unpacksort.models import Blob
 from unpacksort.storage import (
     BlobStore,
     PublicationError,
-    _commit_without_clobbering,
     _hash_closed_stage,
+    commit_without_clobbering,
 )
 
 
@@ -353,7 +353,7 @@ class TestNoHardLinksOnRealFilesystem:
         destination = exfat / "publish-destination.bin"
 
         with pytest.raises(PublicationError, match="atomic no-replace publication"):
-            _commit_without_clobbering(temporary, destination)
+            commit_without_clobbering(temporary, destination)
 
         assert not destination.exists()
         assert temporary.read_bytes() == b"payload"
@@ -365,7 +365,7 @@ class TestNoHardLinksOnRealFilesystem:
         temporary.write_bytes(b"the new bytes")
 
         with pytest.raises(PublicationError, match="refusing to overwrite"):
-            _commit_without_clobbering(temporary, destination)
+            commit_without_clobbering(temporary, destination)
 
         assert destination.read_bytes() == b"somebody else's work"
 

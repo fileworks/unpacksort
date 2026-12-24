@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import gzip
 import io
@@ -14,13 +15,17 @@ from typing import Any
 
 import pytest
 import zstandard
+from typer.testing import CliRunner
 
+from unpacksort.cli import app
 from unpacksort.detection import detect
-from unpacksort.engine import Processor
+from unpacksort.engine import Processor, fingerprint_source
+from unpacksort.journal import Journal, StateConflictError
 from unpacksort.mail import iter_mbox, iter_message_path
-from unpacksort.models import ExitOutcome, Group
+from unpacksort.models import ExitOutcome, Group, Reason
 from unpacksort.policy import Policy
-from unpacksort.storage import BlobStore, StagingError
+from unpacksort.progress import NullProgress
+from unpacksort.storage import BlobStore, PublicationError, StagingError
 
 GOOD = b"unrelated good file"
 
@@ -373,3 +378,273 @@ def test_stage_read_errors_are_not_fatal_staging_errors(tmp_path: Path) -> None:
 
     with Journal(tmp_path / "d") as journal, pytest.raises(OSError, match="damaged source"):
         BlobStore(journal).ingest_stream(Broken(), max_bytes=10)
+
+
+# Resume, reports and logfile -----------------------------------------------
+
+
+@pytest.mark.parametrize("scan", ["inventory", "function"])
+def test_two_file_lists_never_share_a_fingerprint(tmp_path: Path, scan: str) -> None:
+    two, one = tmp_path / "two/input", tmp_path / "one/input"
+    for folder in (two, one):
+        folder.mkdir(parents=True)
+    (two / "a.txt").write_bytes(b"first")
+    (two / "b.txt").write_bytes(b"second")
+    # The former serialization put name and content behind each other.
+    (one / "a.txt").write_bytes(b"firstb.txt\0second")
+    if scan == "function":
+        assert fingerprint_source(two) != fingerprint_source(one)
+        return
+    Processor(two, tmp_path / "output", Policy()).run()
+    with pytest.raises(StateConflictError):
+        Processor(one, tmp_path / "output", Policy()).run()
+
+
+@pytest.mark.parametrize("name", ["report.txt", "manifest.jsonl"])
+def test_reports_of_someone_else_are_never_replaced(tmp_path: Path, name: str) -> None:
+    source, destination = tmp_path / "input", tmp_path / "output"
+    source.mkdir()
+    destination.mkdir()
+    (source / "a.txt").write_bytes(GOOD)
+    (destination / name).write_text("mine")
+    with pytest.raises(StateConflictError, match="is not from this run"):
+        Processor(source, destination, Policy()).run()
+    assert (destination / name).read_text() == "mine"
+    (destination / name).unlink()
+    assert Processor(source, destination, Policy()).run()[2] is ExitOutcome.SUCCESS
+    # Its own reports are replaced when the same command runs again, but not an edited one.
+    assert Processor(source, destination, Policy()).run()[2] is ExitOutcome.SUCCESS
+    (destination / name).write_text("my notes")
+    with pytest.raises(StateConflictError, match="is not from this run"):
+        Processor(source, destination, Policy()).run()
+    assert (destination / name).read_text() == "my notes"
+
+
+@pytest.mark.parametrize("name", ["report.txt", "manifest.jsonl"])
+def test_notes_saved_at_the_last_moment_survive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    source, destination = tmp_path / "input", tmp_path / "output"
+    source.mkdir()
+    (source / "a.txt").write_bytes(GOOD)
+    Processor(source, destination, Policy()).run()
+    Processor(source, destination, Policy()).run()
+    assert (destination / ".unpacksort" / "tmp" / f"previous-{name}").is_file()
+    move = Path.rename
+
+    def save_first(self: Path, target: Path) -> Path:
+        if self == destination / name:
+            self.write_text("my notes")
+        return move(self, target)
+
+    monkeypatch.setattr(Path, "rename", save_first)
+    with pytest.raises(StateConflictError, match="is not from this run"):
+        Processor(source, destination, Policy()).run()
+    assert (destination / name).read_text() == "my notes"
+
+
+@pytest.mark.parametrize("name", ["report.txt", "manifest.jsonl"])
+def test_an_older_report_put_back_by_hand_is_not_ours_any_more(tmp_path: Path, name: str) -> None:
+    source, destination = tmp_path / "input", tmp_path / "output"
+    source.mkdir()
+    (source / "a.txt").write_bytes(GOOD)
+    Processor(source, destination, Policy()).run()
+    with Journal(destination) as journal:
+        journal.expect_report(name, "older")
+        journal.record_report(name, "current")
+        assert journal.report_digests(name) == ["current"]
+
+
+@pytest.mark.parametrize("name", ["report.txt", "manifest.jsonl"])
+def test_an_interruption_before_the_reports_does_not_make_a_foreign_one_ours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    source, destination = tmp_path / "input", tmp_path / "output"
+    source.mkdir()
+    (source / "a.txt").write_bytes(GOOD)
+
+    def interrupt(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr("unpacksort.reporting.commit_without_clobbering", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            Processor(source, destination, Policy()).run()
+    (destination / name).write_text("mine")
+    with pytest.raises(StateConflictError, match="is not from this run"):
+        Processor(source, destination, Policy()).run()
+    assert (destination / name).read_text() == "mine"
+    (destination / name).unlink()
+    assert Processor(source, destination, Policy()).run()[2] is ExitOutcome.SUCCESS
+
+
+@pytest.mark.parametrize("log", ["input/a.txt", "input/new.log", "output/report.txt", "linked"])
+def test_logfile_never_touches_source_or_result(tmp_path: Path, log: str) -> None:
+    source = tmp_path / "input"
+    source.mkdir()
+    (source / "a.txt").write_bytes(GOOD)
+    (tmp_path / "linked").hardlink_to(source / "a.txt")
+    result = CliRunner().invoke(
+        app, [str(source), str(tmp_path / "output"), "--log-file", str(tmp_path / log)]
+    )
+    assert result.exit_code == ExitOutcome.USAGE
+    assert (source / "a.txt").read_bytes() == GOOD
+    assert [path.name for path in source.iterdir()] == ["a.txt"]
+    assert not (tmp_path / "output").exists()
+
+
+def test_missing_hard_links_are_reported_before_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def link(*_args: object) -> None:
+        raise OSError(errno.ENOTSUP, "not supported")
+
+    monkeypatch.setattr("os.link", link)
+    monkeypatch.setattr(Processor, "_discover", lambda *_args: pytest.fail("started"))
+    source = tmp_path / "input"
+    source.mkdir()
+    with pytest.raises(PublicationError, match="unavailable on this filesystem"):
+        Processor(source, tmp_path / "output", Policy()).run()
+
+
+# Ambiguous containers -------------------------------------------------------
+
+
+def _zip(members: dict[str, bytes], compression: int = zipfile.ZIP_STORED) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression) as archive:
+        for name, payload in members.items():
+            archive.writestr(name, payload)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        _zip({"a.txt": b"first"}) + _zip({"b.txt": b"second"}),
+        _zip({"a.txt": b"first"}) + _zip({}),
+        _zip({"a.txt": b"first", "lost/": b"bytes in a folder"}),
+    ],
+    ids=["two archives", "empty second archive", "folder with bytes"],
+)
+def test_zip_with_unlisted_bytes_is_partial_and_kept(tmp_path: Path, payload: bytes) -> None:
+    outcome, published, _records = _run(tmp_path, {"x.zip": payload})
+    assert outcome is ExitOutcome.PARTIAL
+    assert published == [payload]
+
+
+def test_damaged_zip_member_is_found_while_it_is_read(tmp_path: Path) -> None:
+    payload = _zip({"a.txt": b"first content", "b.txt": GOOD})
+    damaged = payload.replace(b"first content", b"first c0ntent")
+    outcome, published, records = _run(tmp_path, {"x.zip": damaged})
+    assert outcome is ExitOutcome.PARTIAL
+    assert published == [damaged]
+    assert Reason.CORRUPT_ARCHIVE.value in {record.get("reason") for record in records}
+
+
+@pytest.mark.parametrize("mode", ["gz", "bz2", "xz", "zst"])
+def test_tar_expansion_ratio_is_limited(tmp_path: Path, mode: str) -> None:
+    members = {"zeros.bin": b"\0" * 100_000}
+    payload = (
+        zstandard.ZstdCompressor().compress(_tar(members))
+        if mode == "zst"
+        else _tar(members, f"w:{mode}")
+    )
+    outcome, published, records = _run(tmp_path, {"x.tar": payload}, Policy(max_expansion_ratio=10))
+    assert outcome is ExitOutcome.PARTIAL
+    assert published == [payload]
+    assert Reason.EXPANSION_RATIO_LIMIT.value in {record.get("reason") for record in records}
+
+
+def test_file_and_folder_of_one_name_are_both_published(tmp_path: Path) -> None:
+    payload = _zip({"letter.txt": b"a file", "letter.txt/b.txt": b"in a folder"})
+    outcome, published, _records = _run(tmp_path, {"x.zip": payload})
+    assert outcome is ExitOutcome.SUCCESS
+    assert sorted(published) == [b"a file", b"in a folder"]
+
+
+def test_damaged_duplicate_still_makes_the_result_partial(tmp_path: Path) -> None:
+    broken = b"these bytes are not a PDF"
+    outcome, published, records = _run(tmp_path, {"a.txt": broken, "b.pdf": broken})
+    assert outcome is ExitOutcome.PARTIAL
+    assert published == [broken]
+    assert Reason.CORRUPT_PDF.value in {record.get("reason") for record in records}
+
+
+class _CountedFailures(NullProgress):
+    total = 0
+
+    def failed(self, count: int = 1) -> None:
+        self.total += count
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_progress_counts_every_unprocessed_file(tmp_path: Path, nested: bool) -> None:
+    source = tmp_path / "input"
+    source.mkdir()
+    rar = b"Rar!\x1a\x07\x01\x00 rest"
+    (source / ("x.zip" if nested else "x.rar")).write_bytes(_zip({"x.rar": rar}) if nested else rar)
+    for _attempt in range(2):  # the second run resumes from the journal
+        progress = _CountedFailures()
+        Processor(source, tmp_path / "output", Policy(), progress=progress).run()
+        assert progress.total == 1
+
+
+# Attached messages ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("line", [b"\r\n", b"\n"])
+@pytest.mark.parametrize("encoding", ["7bit", "base64", "quoted-printable"])
+def test_attached_message_keeps_its_bytes_and_its_attachments(
+    tmp_path: Path, encoding: str, line: bytes
+) -> None:
+    inner = line.join(
+        [
+            b"From: a@example.test",
+            b"To:  b@example.test",
+            b"Subject: inner",
+            b"MIME-Version: 1.0",
+            b'Content-Type: multipart/mixed; boundary="in"',
+            b"",
+            b"--in",
+            b'Content-Disposition: attachment; filename="note.txt"',
+            b"",
+            b"inner attachment",
+            b"--in--",
+            b"",
+        ]
+    )
+    body = {
+        "7bit": inner,
+        "base64": line.join(base64.encodebytes(inner).split(b"\n")),
+        "quoted-printable": inner.replace(b"=", b"=3D"),
+    }[encoding]
+    outer = line.join(
+        [
+            b"From: c@example.test",
+            b"To: d@example.test",
+            b"MIME-Version: 1.0",
+            b'Content-Type: multipart/mixed; boundary="out"',
+            b"",
+            b"--out",
+            b"Content-Type: message/rfc822",
+            b"Content-Transfer-Encoding: " + encoding.encode(),
+            b"",
+            body,
+            b"--out--",
+            b"",
+        ]
+    )
+    outcome, published, _records = _run(tmp_path, {"m.eml": outer})
+    assert outcome is ExitOutcome.SUCCESS
+    assert sorted(published) == sorted([inner, b"inner attachment"])
+
+
+def test_attached_message_that_cannot_be_decoded_is_partial(tmp_path: Path) -> None:
+    outer = (
+        b"From: c@example.test\nTo: d@example.test\nMIME-Version: 1.0\n"
+        b"Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n\n%%% no\n"
+    )
+    outcome, _published, records = _run(tmp_path, {"m.eml": outer})
+    assert outcome is ExitOutcome.PARTIAL
+    assert Reason.TRANSFER_DECODE_FAILED.value in {record.get("reason") for record in records}

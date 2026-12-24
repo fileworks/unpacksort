@@ -11,6 +11,7 @@ import stat
 import tempfile
 import weakref
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
@@ -43,7 +44,7 @@ from unpacksort.models import (
 from unpacksort.planner import iter_freeze_plan
 from unpacksort.policy import Accounting, ContainerAccounting, LimitExceededError, Policy
 from unpacksort.progress import NullProgress, ProgressSink
-from unpacksort.reporting import write_outputs
+from unpacksort.reporting import OUTPUT_NAMES, is_failure, require_own_report, write_outputs
 from unpacksort.safety import portable_text_key, safe_component
 from unpacksort.source_io import UnsafeSourceError, open_source
 from unpacksort.storage import BlobStore
@@ -69,6 +70,7 @@ class _RecordBuffer:
     """Disk-backed tentative subtree preserving all-or-nothing expansion."""
 
     def __init__(self) -> None:
+        self.unprocessed = 0
         self._connection = sqlite3.connect("")
         self._connection.execute(
             "CREATE TABLE records ("
@@ -83,6 +85,7 @@ class _RecordBuffer:
         self.record_container_record(container.to_record())
 
     def record_occurrence_record(self, record: dict[str, Any]) -> None:
+        self.unprocessed += record["status"] == Status.UNPROCESSED.value
         self._record("occurrence", record)
 
     def record_container_record(self, record: dict[str, Any]) -> None:
@@ -144,23 +147,7 @@ class _SourceInventory:
         for ordinal, (candidate, relative, ancestry, unsafe_reason) in enumerate(
             _walk_directory(source)
         ):
-            digest.update(relative.encode("utf-8", "surrogatepass"))
-            digest.update(b"\0")
-            if unsafe_reason is not None:
-                digest.update(unsafe_reason.value.encode())
-            else:
-                try:
-                    _update_file_digest(digest, candidate, source)
-                    if on_file is not None:
-                        on_file()
-                except OSError:
-                    digest.update(Reason.UNREADABLE.value.encode())
-                    try:
-                        metadata = candidate.stat(follow_symlinks=False)
-                    except OSError:
-                        pass
-                    else:
-                        digest.update(f"{metadata.st_size}:{metadata.st_mtime_ns}".encode())
+            digest.update(_entry_record(candidate, relative, unsafe_reason, source, on_file))
             self._connection.execute(
                 "INSERT INTO entries("
                 "ordinal, path, relative_path, ancestry, unsafe_reason"
@@ -265,8 +252,11 @@ class Processor:
         try:
             with Journal(self.destination) as journal:
                 journal.prepare(self.source_identity, self.policy, tool_version=__version__)
+                self._refuse_foreign_reports(journal)
                 store = BlobStore(journal)
-                if journal.phase == "discovery":
+                store.require_no_replace_publication()
+                resumed = journal.phase != "discovery"
+                if not resumed:
                     self.progress.phase("discovery")
                     self._discover(journal, store)
                     journal.set_accounting(
@@ -283,10 +273,12 @@ class Processor:
                 else:
                     self.accounting.members, self.accounting.expanded_bytes = journal.accounting()
                 self.progress.phase("publish", total=journal.plan_count())
-                self._publish(journal, store, journal.iter_plan_records())
+                self._publish(journal, store, journal.iter_plan_records(), count_failures=resumed)
                 self.progress.phase("report")
                 manifest, report, outcome = write_outputs(
                     self.destination,
+                    staging=store.temp,
+                    journal=journal,
                     source={
                         "fingerprint": self.source_identity.fingerprint,
                         "kind": self.source_identity.kind,
@@ -301,6 +293,23 @@ class Processor:
                 return manifest, report, outcome
         finally:
             self._inventory.close()
+
+    def _refuse_foreign_reports(self, journal: Journal) -> None:
+        """Never replace a report file that this journal did not write."""
+
+        for name in OUTPUT_NAMES:
+            require_own_report(self.destination / name, journal)
+
+    def _record_occurrence(self, journal: _RecordSink, occurrence: Occurrence) -> None:
+        journal.record_occurrence(occurrence)
+        # A tentative subtree is counted when it is committed.
+        if isinstance(journal, Journal) and occurrence.status is Status.UNPROCESSED:
+            self.progress.failed()
+
+    def _commit_subtree(self, subtree: _RecordBuffer, journal: _RecordSink) -> None:
+        subtree.flush(journal)
+        if isinstance(journal, Journal) and subtree.unprocessed:
+            self.progress.failed(subtree.unprocessed)
 
     def _discover(self, journal: Journal, store: BlobStore) -> None:
         if self.source.is_file():
@@ -569,7 +578,6 @@ class Processor:
             raise
         except Exception as error:
             _LOGGER.exception("could not process %s; keeping the original", source_path)
-            self.progress.failed()
             self._record_blob_occurrence(
                 journal,
                 blob,
@@ -788,7 +796,7 @@ class Processor:
                 expanded_bytes=container_budget.expanded_bytes,
             )
         )
-        subtree.flush(journal)
+        self._commit_subtree(subtree, journal)
         self.progress.phase("discovery")
 
     def _process_mail_container(
@@ -920,7 +928,7 @@ class Processor:
                 expanded_bytes=container_budget.expanded_bytes,
             ),
         )
-        subtree.flush(journal)
+        self._commit_subtree(subtree, journal)
         self.progress.phase("discovery")
 
     def _container_failure(
@@ -988,7 +996,8 @@ class Processor:
             )
         sort_key = self._sort_key(source_path, ancestry, logical_name)
         occurrence_id = _stable_id("occurrence", *sort_key)
-        journal.record_occurrence(
+        self._record_occurrence(
+            journal,
             Occurrence(
                 occurrence_id=occurrence_id,
                 sort_key=sort_key,
@@ -1018,7 +1027,6 @@ class Processor:
         diagnostics: tuple[Diagnostic, ...] = (),
         metadata: dict[str, str] | None = None,
     ) -> None:
-        self.progress.failed()
         detection = DetectionResult(
             "application/octet-stream",
             Group.ARCHIVES_UNPROCESSED,
@@ -1036,7 +1044,8 @@ class Processor:
             occurrence_metadata["name_normalization_reasons"] = ",".join(
                 normalization_reasons,
             )
-        journal.record_occurrence(
+        self._record_occurrence(
+            journal,
             Occurrence(
                 occurrence_id=_stable_id("occurrence", *sort_key, reason.value),
                 sort_key=sort_key,
@@ -1146,9 +1155,13 @@ class Processor:
         journal: Journal,
         store: BlobStore,
         plan: Iterable[dict[str, Any]],
+        *,
+        count_failures: bool,
     ) -> None:
         for record in plan:
             self.progress.advance()
+            if count_failures and is_failure(record):
+                self.progress.failed()
             if record.get("canonical_occurrence_id") != record["occurrence_id"]:
                 continue
             relative = record.get("canonical_path")
@@ -1175,34 +1188,43 @@ def fingerprint_source(
 ) -> SourceIdentity:
     """Hash deterministic source identities and content before journal reuse."""
 
-    digest = hashlib.sha256()
     if path.is_file():
-        digest.update(b"mbox\0")
+        digest = hashlib.sha256(b"mbox\0")
         digest.update(path.name.encode("utf-8", "surrogatepass"))
         _update_file_digest(digest, path, path.parent)
         if on_file is not None:
             on_file()
         return SourceIdentity("mbox", path.name, digest.hexdigest())
-    digest.update(b"directory\0")
+    digest = hashlib.sha256(b"directory\0")
     for candidate, relative, _ancestry, unsafe_reason in _walk_directory(path):
-        digest.update(relative.encode("utf-8", "surrogatepass"))
-        digest.update(b"\0")
-        if unsafe_reason is not None:
-            digest.update(unsafe_reason.value.encode())
-        else:
-            try:
-                _update_file_digest(digest, candidate, path)
-                if on_file is not None:
-                    on_file()
-            except OSError:
-                digest.update(Reason.UNREADABLE.value.encode())
-                try:
-                    metadata = candidate.stat(follow_symlinks=False)
-                except OSError:
-                    pass
-                else:
-                    digest.update(f"{metadata.st_size}:{metadata.st_mtime_ns}".encode())
+        digest.update(_entry_record(candidate, relative, unsafe_reason, path, on_file))
     return SourceIdentity("directory", path.name, digest.hexdigest())
+
+
+def _entry_record(
+    candidate: Path,
+    relative: str,
+    unsafe_reason: Reason | None,
+    root: Path,
+    on_file: Callable[[], object] | None,
+) -> bytes:
+    """Describe one entry so that no other list of files gives the same bytes."""
+
+    if unsafe_reason is not None:
+        content = unsafe_reason.value
+    else:
+        digest = hashlib.sha256()
+        try:
+            _update_file_digest(digest, candidate, root)
+            content = f"sha256:{digest.hexdigest()}"
+            if on_file is not None:
+                on_file()
+        except OSError:
+            content = Reason.UNREADABLE.value
+            with suppress(OSError):
+                metadata = candidate.stat(follow_symlinks=False)
+                content += f":{metadata.st_size}:{metadata.st_mtime_ns}"
+    return json.dumps([relative, content]).encode() + b"\n"
 
 
 def _walk_directory(
