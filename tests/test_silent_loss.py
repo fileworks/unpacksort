@@ -24,7 +24,7 @@ from unpacksort.journal import StateConflictError
 from unpacksort.mail import iter_mbox, iter_message_path
 from unpacksort.models import ExitOutcome, Group, Reason
 from unpacksort.policy import Policy
-from unpacksort.progress import Progress
+from unpacksort.progress import NullProgress
 from unpacksort.storage import BlobStore, PublicationError, StagingError
 
 GOOD = b"unrelated good file"
@@ -509,19 +509,23 @@ def test_damaged_duplicate_still_makes_the_result_partial(tmp_path: Path) -> Non
     assert Reason.CORRUPT_PDF.value in {record.get("reason") for record in records}
 
 
+class _CountedFailures(NullProgress):
+    total = 0
+
+    def failed(self, count: int = 1) -> None:
+        self.total += count
+
+
 @pytest.mark.parametrize("nested", [False, True])
-def test_progress_counts_every_unprocessed_file(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, nested: bool
-) -> None:
+def test_progress_counts_every_unprocessed_file(tmp_path: Path, nested: bool) -> None:
     source = tmp_path / "input"
     source.mkdir()
     rar = b"Rar!\x1a\x07\x01\x00 rest"
     (source / ("x.zip" if nested else "x.rar")).write_bytes(_zip({"x.rar": rar}) if nested else rar)
     for _attempt in range(2):  # the second run resumes from the journal
-        caplog.clear()
-        with caplog.at_level("INFO", "unpacksort.progress"), Progress() as progress:
-            Processor(source, tmp_path / "output", Policy(), progress=progress).run()
-        assert "failures=1" in caplog.messages[-1]
+        progress = _CountedFailures()
+        Processor(source, tmp_path / "output", Policy(), progress=progress).run()
+        assert progress.total == 1
 
 
 # Attached messages ----------------------------------------------------------
