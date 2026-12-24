@@ -24,6 +24,9 @@ source visibility does not imply public binary distribution.
 
 ## Install
 
+This page describes the current source. Anything listed under *Unreleased* in the
+[changelog](CHANGELOG.md) is not in the released version yet.
+
 **Public source installation needs no account or private repository access.**
 Install Python 3.12+, pipx and Git. Replace `RELEASE_TAG` with a stable tag
 from [public tags](https://github.com/fileworks/unpacksort/tags), then run:
