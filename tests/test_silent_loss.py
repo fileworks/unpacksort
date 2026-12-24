@@ -20,7 +20,7 @@ from typer.testing import CliRunner
 from unpacksort.cli import app
 from unpacksort.detection import detect
 from unpacksort.engine import Processor, fingerprint_source
-from unpacksort.journal import StateConflictError
+from unpacksort.journal import Journal, StateConflictError
 from unpacksort.mail import iter_mbox, iter_message_path
 from unpacksort.models import ExitOutcome, Group, Reason
 from unpacksort.policy import Policy
@@ -418,6 +418,39 @@ def test_reports_of_someone_else_are_never_replaced(tmp_path: Path, name: str) -
     with pytest.raises(StateConflictError, match="is not from this run"):
         Processor(source, destination, Policy()).run()
     assert (destination / name).read_text() == "my notes"
+
+
+@pytest.mark.parametrize("name", ["report.txt", "manifest.jsonl"])
+def test_notes_saved_at_the_last_moment_survive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    source, destination = tmp_path / "input", tmp_path / "output"
+    source.mkdir()
+    (source / "a.txt").write_bytes(GOOD)
+    Processor(source, destination, Policy()).run()
+    move = Path.rename
+
+    def save_first(self: Path, target: Path) -> Path:
+        if self == destination / name:
+            self.write_text("my notes")
+        return move(self, target)
+
+    monkeypatch.setattr(Path, "rename", save_first)
+    with pytest.raises(StateConflictError, match="is not from this run"):
+        Processor(source, destination, Policy()).run()
+    assert (destination / name).read_text() == "my notes"
+
+
+@pytest.mark.parametrize("name", ["report.txt", "manifest.jsonl"])
+def test_an_older_report_put_back_by_hand_is_not_ours_any_more(tmp_path: Path, name: str) -> None:
+    source, destination = tmp_path / "input", tmp_path / "output"
+    source.mkdir()
+    (source / "a.txt").write_bytes(GOOD)
+    Processor(source, destination, Policy()).run()
+    with Journal(destination) as journal:
+        journal.expect_report(name, "older")
+        journal.record_report(name, "current")
+        assert journal.report_digests(name) == ["current"]
 
 
 @pytest.mark.parametrize("name", ["report.txt", "manifest.jsonl"])

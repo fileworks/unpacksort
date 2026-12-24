@@ -169,15 +169,23 @@ class Journal:
         return self._get("phase") or "discovery"
 
     def report_digests(self, name: str) -> list[str]:
-        """Return every content this journal wrote, or was about to write, under *name*."""
+        """Return the content published under *name*, and the one that was to replace it."""
 
         known: list[str] = json.loads(self._get(f"report:{name}") or "[]")
         return known
 
-    def record_report(self, name: str, digest: str) -> None:
+    def expect_report(self, name: str, digest: str) -> None:
         """Record the content of a report file before it gets its name."""
 
-        known = sorted({*self.report_digests(name), digest})
+        self._set_reports(name, {*self.report_digests(name), digest})
+
+    def record_report(self, name: str, digest: str) -> None:
+        """Record that this content has the name now. Earlier ones no longer count."""
+
+        self._set_reports(name, {digest})
+
+    def _set_reports(self, name: str, digests: set[str]) -> None:
+        known = sorted(digests)
         with self.transaction():
             self._set(f"report:{name}", json.dumps(known))
 

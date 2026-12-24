@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Any
 from unpacksort.journal import Journal, StateConflictError
 from unpacksort.models import ExitOutcome, Status
 from unpacksort.policy import Accounting, Policy
-from unpacksort.storage import commit_without_clobbering
+from unpacksort.storage import PublicationError, commit_without_clobbering
 
 OUTPUT_NAMES = ("manifest.jsonl", "report.txt")
 
@@ -45,15 +46,15 @@ def _file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def require_own_report(path: Path, journal: Journal) -> bool:
+def require_own_report(path: Path, journal: Journal, *, name: str | None = None) -> bool:
     """Whether *path* exists; refuse it when it is not what this journal wrote."""
 
     if not os.path.lexists(path):
         return False
-    known = journal.report_digests(path.name)
+    known = journal.report_digests(name or path.name)
     if not known or path.is_symlink() or not path.is_file() or _file_digest(path) not in known:
         msg = (
-            f"{path.name} in the destination is not from this run; move it away or choose "
+            f"{name or path.name} in the destination is not from this run; move it away or choose "
             "another destination"
         )
         raise StateConflictError(msg)
@@ -165,12 +166,47 @@ def _atomic_lines(path: Path, staging: Path, lines: Iterable[str], journal: Jour
                 stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
+        digest = _file_digest(temporary)
         # Recorded first: after an interruption the file is still known as ours.
-        journal.record_report(path.name, _file_digest(temporary))
-        if require_own_report(path, journal):
-            temporary.replace(path)
-        else:
+        journal.expect_report(path.name, digest)
+        previous = _take_own_report(path, staging, journal)
+        try:
             commit_without_clobbering(temporary, path)
+        except BaseException:
+            if previous is not None:
+                _put_back(previous, path)
+            raise
+        journal.record_report(path.name, digest)
+        if previous is not None:
+            previous.unlink()
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _take_own_report(path: Path, staging: Path, journal: Journal) -> Path | None:
+    """Move the earlier report aside, and prove there that it is the one we wrote.
+
+    Somebody can save notes into the report at any moment. Behind its name the
+    content could still change after the check; moved aside, it can not.
+    """
+    if not require_own_report(path, journal):
+        return None
+    # Not a "blob-" name: those are cleared at the next start, whatever they hold.
+    previous = staging / f"previous-{secrets.token_hex(8)}-{path.name}"
+    path.rename(previous)
+    try:
+        require_own_report(previous, journal, name=path.name)
+    except BaseException:
+        _put_back(previous, path)
+        raise
+    return previous
+
+
+def _put_back(previous: Path, path: Path) -> None:
+    """Return a report to its name, or beside it when a new file took that name."""
+    try:
+        commit_without_clobbering(previous, path)
+    except PublicationError:
+        kept = path.with_name(f"{path.stem}-kept-{secrets.token_hex(4)}{path.suffix}")
+        commit_without_clobbering(previous, kept)
