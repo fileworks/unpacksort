@@ -160,6 +160,13 @@ class _PlannerState:
         ).fetchone()
         return None if row is None else str(row[0])
 
+    def name_is_free(self, directory_key: str, name_key: str) -> bool:
+        """Files and folders share the names of one parent folder."""
+
+        return self.file_digest(directory_key, name_key) is None and not self.directory_is_occupied(
+            directory_key, name_key
+        )
+
     def occupy_file(self, directory_key: str, name_key: str, digest: str) -> None:
         self._connection.execute(
             "INSERT INTO occupied_files(directory_key, name_key, digest) VALUES (?, ?, ?)",
@@ -274,7 +281,9 @@ def _assign_path(
     chosen = requested_name if suffix == 0 else suffixed_name(requested_name, suffix)
     candidate_key = collision_key(chosen)
     prior_digest = state.file_digest(directory_key, candidate_key)
-    while prior_digest is not None and prior_digest != digest:
+    while (prior_digest is not None and prior_digest != digest) or state.directory_is_occupied(
+        directory_key, candidate_key
+    ):
         suffix += 1
         chosen = suffixed_name(requested_name, suffix)
         candidate_key = collision_key(chosen)
@@ -312,7 +321,7 @@ def _portable_directories(
         if assigned is None:
             suffix = state.directory_allocation_cursor(parent_key, collision_key(safe))
             assigned = safe if suffix == 0 else suffixed_name(safe, suffix)
-            while state.directory_is_occupied(parent_key, collision_key(assigned)):
+            while not state.name_is_free(parent_key, collision_key(assigned)):
                 suffix += 1
                 assigned = suffixed_name(safe, suffix)
             state.assign_directory(parent_key, assignment_key, assigned)

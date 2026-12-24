@@ -168,6 +168,18 @@ class Journal:
 
         return self._get("phase") or "discovery"
 
+    @property
+    def owns_reports(self) -> bool:
+        """Whether the report files in the destination come from this journal."""
+
+        return self._get("reports") == "claimed"
+
+    def claim_reports(self) -> None:
+        """Record, before the first write, that this run writes the report files."""
+
+        with self.transaction():
+            self._set("reports", "claimed")
+
     def prepare(self, source: SourceIdentity, policy: Policy, *, tool_version: str) -> None:
         """Create or validate compatibility metadata."""
 

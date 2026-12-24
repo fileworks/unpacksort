@@ -189,7 +189,8 @@ def test_streamed_repeated_names_use_bounded_candidate_lookups(
         "documents/invoice.pdf" if index == 0 else f"documents/invoice_{index}.pdf"
         for index in range(total)
     ]
-    assert candidate_lookups == total
+    # One lookup for each name and one for the folder that holds them.
+    assert candidate_lookups == total + 1
 
 
 def test_hierarchy_is_portable_and_pdf_only_does_not_publish_unprocessed() -> None:

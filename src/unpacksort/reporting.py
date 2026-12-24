@@ -12,11 +12,27 @@ from typing import Any
 from unpacksort.models import ExitOutcome, Status
 from unpacksort.policy import Accounting, Policy
 
+OUTPUT_NAMES = ("manifest.jsonl", "report.txt")
+
+
+def is_failure(record: dict[str, Any]) -> bool:
+    """Tell whether something about this record could not be processed.
+
+    A damaged file can have the bytes of a file that was published under another
+    name. It is then a duplicate, but its own problem still counts.
+    """
+
+    status = record["status"]
+    return bool(
+        status == Status.UNPROCESSED.value
+        or (status == Status.DUPLICATE.value and record.get("reason"))
+    )
+
 
 def outcome_for(plan: Iterable[dict[str, Any]]) -> ExitOutcome:
     """Derive success versus durable partial success."""
 
-    if any(record["status"] == Status.UNPROCESSED.value for record in plan):
+    if any(is_failure(record) for record in plan):
         return ExitOutcome.PARTIAL
     return ExitOutcome.SUCCESS
 
@@ -24,6 +40,7 @@ def outcome_for(plan: Iterable[dict[str, Any]]) -> ExitOutcome:
 def write_outputs(
     destination: Path,
     *,
+    staging: Path,
     source: dict[str, str],
     policy: Policy,
     accounting: Accounting,
@@ -71,7 +88,7 @@ def write_outputs(
             groups[str(occurrence["detection"]["group"])] += 1
             if occurrence.get("reason"):
                 reasons[str(occurrence["reason"])] += 1
-            if status == Status.UNPROCESSED.value:
+            if is_failure(occurrence):
                 outcome = ExitOutcome.PARTIAL
             yield json.dumps(
                 {"record_type": "occurrence", **occurrence},
@@ -79,8 +96,8 @@ def write_outputs(
                 separators=(",", ":"),
             )
 
-    manifest = destination / "manifest.jsonl"
-    _atomic_lines(manifest, manifest_lines())
+    manifest = destination / OUTPUT_NAMES[0]
+    _atomic_lines(manifest, staging, manifest_lines())
 
     report_lines = [
         "unpacksort report",
@@ -108,27 +125,14 @@ def write_outputs(
         f"  run_bytes: {policy.max_run_bytes}",
         f"  expansion_ratio: {policy.max_expansion_ratio:g}",
     ]
-    report = destination / "report.txt"
-    _atomic_text(report, "\n".join(report_lines) + "\n")
+    report = destination / OUTPUT_NAMES[1]
+    _atomic_lines(report, staging, report_lines)
     return manifest, report, outcome
 
 
-def _atomic_text(path: Path, text: str) -> None:
-    temporary = path.with_name(f".{path.name}.unpacksort.tmp")
-    temporary.unlink(missing_ok=True)
-    try:
-        with temporary.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
-def _atomic_lines(path: Path, lines: Iterable[str]) -> None:
-    temporary = path.with_name(f".{path.name}.unpacksort.tmp")
+def _atomic_lines(path: Path, staging: Path, lines: Iterable[str]) -> None:
+    # The private folder is on the same filesystem and holds no file of the user.
+    temporary = staging / f"blob-{path.name}.tmp"
     temporary.unlink(missing_ok=True)
     try:
         with temporary.open("x", encoding="utf-8", newline="\n") as stream:

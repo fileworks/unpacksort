@@ -54,7 +54,9 @@ gh pr merge --squash
 
 The Quality run on `main` for the squash commit must pass every job (all
 OS/Python installed-wheel E2E jobs, dependency audit, docs links and real exFAT
-refusal evidence); `scripts/release_quality.py` refuses anything else.
+refusal evidence). `scripts/release_quality.py` refuses a missing, unfinished or
+unsuccessful run. GitHub also calls a run successful when a job was skipped, so
+check in `gh run view "$RUN"` that none was.
 
 ```sh
 git fetch origin

@@ -61,6 +61,18 @@ class BlobStore:
             if candidate.is_file():
                 candidate.unlink()
 
+    def require_no_replace_publication(self) -> None:
+        """Find out before a long run, not after it, whether files can be published."""
+
+        source = self.temp / "blob-link-probe.tmp"
+        target = self.temp / "blob-link-probe-2.tmp"
+        try:
+            source.touch()
+            _commit_without_clobbering(source, target)
+        finally:
+            source.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
+
     def ingest_path(
         self,
         path: Path,
