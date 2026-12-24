@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections import Counter
@@ -9,8 +10,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from unpacksort.journal import Journal, StateConflictError
 from unpacksort.models import ExitOutcome, Status
 from unpacksort.policy import Accounting, Policy
+from unpacksort.storage import commit_without_clobbering
 
 OUTPUT_NAMES = ("manifest.jsonl", "report.txt")
 
@@ -37,10 +40,31 @@ def outcome_for(plan: Iterable[dict[str, Any]]) -> ExitOutcome:
     return ExitOutcome.SUCCESS
 
 
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def require_own_report(path: Path, journal: Journal) -> bool:
+    """Whether *path* exists; refuse it when it is not what this journal wrote."""
+
+    if not os.path.lexists(path):
+        return False
+    known = journal.report_digests(path.name)
+    if not known or path.is_symlink() or not path.is_file() or _file_digest(path) not in known:
+        msg = (
+            f"{path.name} in the destination is not from this run; move it away or choose "
+            "another destination"
+        )
+        raise StateConflictError(msg)
+    return True
+
+
 def write_outputs(
     destination: Path,
     *,
     staging: Path,
+    journal: Journal,
     source: dict[str, str],
     policy: Policy,
     accounting: Accounting,
@@ -97,7 +121,7 @@ def write_outputs(
             )
 
     manifest = destination / OUTPUT_NAMES[0]
-    _atomic_lines(manifest, staging, manifest_lines())
+    _atomic_lines(manifest, staging, manifest_lines(), journal)
 
     report_lines = [
         "unpacksort report",
@@ -126,11 +150,11 @@ def write_outputs(
         f"  expansion_ratio: {policy.max_expansion_ratio:g}",
     ]
     report = destination / OUTPUT_NAMES[1]
-    _atomic_lines(report, staging, report_lines)
+    _atomic_lines(report, staging, report_lines, journal)
     return manifest, report, outcome
 
 
-def _atomic_lines(path: Path, staging: Path, lines: Iterable[str]) -> None:
+def _atomic_lines(path: Path, staging: Path, lines: Iterable[str], journal: Journal) -> None:
     # The private folder is on the same filesystem and holds no file of the user.
     temporary = staging / f"blob-{path.name}.tmp"
     temporary.unlink(missing_ok=True)
@@ -141,7 +165,12 @@ def _atomic_lines(path: Path, staging: Path, lines: Iterable[str]) -> None:
                 stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(path)
+        # Recorded first: after an interruption the file is still known as ours.
+        journal.record_report(path.name, _file_digest(temporary))
+        if require_own_report(path, journal):
+            temporary.replace(path)
+        else:
+            commit_without_clobbering(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise

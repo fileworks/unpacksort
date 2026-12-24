@@ -84,6 +84,7 @@ def test_generated_inventory_plan_and_report_stay_disk_backed(tmp_path: Path) ->
         manifest, report, outcome = write_outputs(
             destination,
             staging=destination,
+            journal=journal,
             source={
                 "fingerprint": inventory.identity.fingerprint,
                 "kind": inventory.identity.kind,

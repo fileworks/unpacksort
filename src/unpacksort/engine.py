@@ -44,7 +44,7 @@ from unpacksort.models import (
 from unpacksort.planner import iter_freeze_plan
 from unpacksort.policy import Accounting, ContainerAccounting, LimitExceededError, Policy
 from unpacksort.progress import NullProgress, ProgressSink
-from unpacksort.reporting import OUTPUT_NAMES, is_failure, write_outputs
+from unpacksort.reporting import OUTPUT_NAMES, is_failure, require_own_report, write_outputs
 from unpacksort.safety import portable_text_key, safe_component
 from unpacksort.source_io import UnsafeSourceError, open_source
 from unpacksort.storage import BlobStore
@@ -275,11 +275,10 @@ class Processor:
                 self.progress.phase("publish", total=journal.plan_count())
                 self._publish(journal, store, journal.iter_plan_records(), count_failures=resumed)
                 self.progress.phase("report")
-                self._refuse_foreign_reports(journal)
-                journal.claim_reports()
                 manifest, report, outcome = write_outputs(
                     self.destination,
                     staging=store.temp,
+                    journal=journal,
                     source={
                         "fingerprint": self.source_identity.fingerprint,
                         "kind": self.source_identity.kind,
@@ -298,15 +297,8 @@ class Processor:
     def _refuse_foreign_reports(self, journal: Journal) -> None:
         """Never replace a report file that this journal did not write."""
 
-        if journal.owns_reports:
-            return
         for name in OUTPUT_NAMES:
-            if os.path.lexists(self.destination / name):
-                msg = (
-                    f"{name} in the destination is not from this run; move it away or choose "
-                    "another destination"
-                )
-                raise StateConflictError(msg)
+            require_own_report(self.destination / name, journal)
 
     def _record_occurrence(self, journal: _RecordSink, occurrence: Occurrence) -> None:
         journal.record_occurrence(occurrence)

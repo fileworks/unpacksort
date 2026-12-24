@@ -168,17 +168,18 @@ class Journal:
 
         return self._get("phase") or "discovery"
 
-    @property
-    def owns_reports(self) -> bool:
-        """Whether the report files in the destination come from this journal."""
+    def report_digests(self, name: str) -> list[str]:
+        """Return every content this journal wrote, or was about to write, under *name*."""
 
-        return self._get("reports") == "claimed"
+        known: list[str] = json.loads(self._get(f"report:{name}") or "[]")
+        return known
 
-    def claim_reports(self) -> None:
-        """Record, before the first write, that this run writes the report files."""
+    def record_report(self, name: str, digest: str) -> None:
+        """Record the content of a report file before it gets its name."""
 
+        known = sorted({*self.report_digests(name), digest})
         with self.transaction():
-            self._set("reports", "claimed")
+            self._set(f"report:{name}", json.dumps(known))
 
     def prepare(self, source: SourceIdentity, policy: Policy, *, tool_version: str) -> None:
         """Create or validate compatibility metadata."""

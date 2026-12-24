@@ -412,7 +412,34 @@ def test_reports_of_someone_else_are_never_replaced(tmp_path: Path, name: str) -
     assert (destination / name).read_text() == "mine"
     (destination / name).unlink()
     assert Processor(source, destination, Policy()).run()[2] is ExitOutcome.SUCCESS
-    # Its own reports are replaced when the same command runs again.
+    # Its own reports are replaced when the same command runs again, but not an edited one.
+    assert Processor(source, destination, Policy()).run()[2] is ExitOutcome.SUCCESS
+    (destination / name).write_text("my notes")
+    with pytest.raises(StateConflictError, match="is not from this run"):
+        Processor(source, destination, Policy()).run()
+    assert (destination / name).read_text() == "my notes"
+
+
+@pytest.mark.parametrize("name", ["report.txt", "manifest.jsonl"])
+def test_an_interruption_before_the_reports_does_not_make_a_foreign_one_ours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    source, destination = tmp_path / "input", tmp_path / "output"
+    source.mkdir()
+    (source / "a.txt").write_bytes(GOOD)
+
+    def interrupt(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr("unpacksort.reporting.commit_without_clobbering", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            Processor(source, destination, Policy()).run()
+    (destination / name).write_text("mine")
+    with pytest.raises(StateConflictError, match="is not from this run"):
+        Processor(source, destination, Policy()).run()
+    assert (destination / name).read_text() == "mine"
+    (destination / name).unlink()
     assert Processor(source, destination, Policy()).run()[2] is ExitOutcome.SUCCESS
 
 

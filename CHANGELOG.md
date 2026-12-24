@@ -19,7 +19,8 @@
 - The TAR member limit stops the listing instead of being checked afterwards, and
   the expansion limit applies to compressed TARs.
 - A changed source is always recognised, so an old result is never reused for it.
-- `report.txt` and `manifest.jsonl` from elsewhere are never replaced. The logfile
+- `report.txt` and `manifest.jsonl` from elsewhere, or edited by you, are never
+  replaced. The logfile
   cannot be placed in the source or the destination.
 - A ZIP that starts with another ZIP, or has a folder entry with contents, makes the
   result partial.

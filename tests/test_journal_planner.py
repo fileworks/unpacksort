@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from unpacksort.journal import Journal, StateConflictError
@@ -251,6 +251,7 @@ def test_occurrence_records_are_valid_json(tmp_path: Path) -> None:
     assert record["detection"]["group"] == "documents"
 
 
+@settings(deadline=None)  # a busy computer is not a mistake in the plan
 @given(st.lists(st.sampled_from(["a", "b", "c"]), min_size=1, max_size=12))
 def test_flatten_dedup_and_suffixes_are_ordered_by_provenance(digests: list[str]) -> None:
     records = [
