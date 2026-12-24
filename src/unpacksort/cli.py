@@ -11,7 +11,7 @@ import typer
 from unpacksort import __version__
 from unpacksort.engine import Processor
 from unpacksort.journal import StateConflictError
-from unpacksort.logging_config import LOG_BACKUPS, configure_logging
+from unpacksort.logging_config import LOG_BACKUPS, configure_logging, tolerate_unprintable_output
 from unpacksort.mail import is_confirmed_mbox
 from unpacksort.models import ExitOutcome
 from unpacksort.policy import GIB, Policy
@@ -108,6 +108,7 @@ def main(
     """Recover content into deterministic type groups."""
 
     del version
+    tolerate_unprintable_output()
     try:
         policy = Policy(
             layout="flatten" if flatten else "hierarchy",

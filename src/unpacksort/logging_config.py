@@ -11,6 +11,13 @@ LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_BACKUPS = 3
 
 
+def tolerate_unprintable_output() -> None:
+    """Never fail over a character that a redirected Windows console cannot encode."""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="replace")
+
+
 def configure_logging(path: Path, *, verbose: bool) -> None:
     """Replace root handlers with compact console and bounded file handlers."""
     path.parent.mkdir(parents=True, exist_ok=True)

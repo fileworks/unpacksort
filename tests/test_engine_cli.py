@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tarfile
 import zipfile
 from email.message import EmailMessage
@@ -472,3 +474,18 @@ def test_unsafe_path_combinations_are_usage_errors(
 
     assert result.exit_code == ExitOutcome.USAGE
     assert message in result.stderr
+
+
+def test_a_redirected_windows_console_does_not_fail_the_run(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "a.txt").write_bytes(b"a")
+    destination = tmp_path / "Ablage →"
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "unpacksort", str(source), str(destination)],
+        capture_output=True,
+        check=False,
+        env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert [path.read_bytes() for path in destination.rglob("a.txt")] == [b"a"]
