@@ -178,7 +178,8 @@ def _atomic_lines(path: Path, staging: Path, lines: Iterable[str], journal: Jour
             raise
         journal.record_report(path.name, digest)
         if previous is not None:
-            previous.unlink()
+            # Kept until the next run: a program can still save into the open file.
+            previous.replace(staging / f"previous-{path.name}")
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise

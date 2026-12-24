@@ -428,6 +428,8 @@ def test_notes_saved_at_the_last_moment_survive(
     source.mkdir()
     (source / "a.txt").write_bytes(GOOD)
     Processor(source, destination, Policy()).run()
+    Processor(source, destination, Policy()).run()
+    assert (destination / ".unpacksort" / "tmp" / f"previous-{name}").is_file()
     move = Path.rename
 
     def save_first(self: Path, target: Path) -> Path:
