@@ -1,6 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [1.1.0] (2026-12-25)
+
+### Changed
+
+- Use a new destination after updating. A destination of an earlier version is refused
+  with `source_fingerprint changed`, also when the source is the same.
+- Some runs that ended with exit code 0 although content was missing now end with 1.
 
 ### Fixed
 
@@ -20,8 +26,7 @@
   the expansion limit applies to compressed TARs.
 - A changed source is always recognised, so an old result is never reused for it.
 - `report.txt` and `manifest.jsonl` from elsewhere, or edited by you, are never
-  replaced. The logfile
-  cannot be placed in the source or the destination.
+  replaced. The logfile cannot be placed in the source or the destination.
 - A ZIP that starts with another ZIP, or has a folder entry with contents, makes the
   result partial.
 - Attached messages keep their original bytes; those sent as base64 or
